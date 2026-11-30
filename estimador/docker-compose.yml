@@ -47,7 +47,7 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 5s
-      start_period: 10s
+      start_period: 30s
       retries: 3
 
   redis:
@@ -68,8 +68,18 @@ services:
       retries: 3
     restart: unless-stopped
 
-  # Session 6 — Postgres for pseudonym mappings + ingestion jobs.
-  # pgvector/pgvector:pg16 ships pgvector compiled; it stays dormant until S07.
+  # Postgres 16 + pgvector (Session 6: pseudonym mappings + ingestion jobs;
+  # Session 8: RAG vector store). pgvector/pgvector:pg16 ships the extension
+  # precompiled — a single ``CREATE EXTENSION vector`` (migration) enables it.
+  #
+  # Service name is estimator-postgres (not plain "postgres") so it does not
+  # collide with estimator-web's own "postgres" service when a root compose
+  # pulls both subprojects in via `include:`. Host port 5433 avoids clashing
+  # with a local Postgres / estimator-web on 5432; inside the network it's 5432.
+  #
+  # DATABASE_URL stays on the sync psycopg driver (Alembic + Session 6 repos);
+  # the async asyncpg URL for the Session 8 store is derived from it in code
+  # (``+psycopg`` → ``+asyncpg``), as in estimator8.
   estimator-postgres:
     image: pgvector/pgvector:pg16
     container_name: estimator-postgres
