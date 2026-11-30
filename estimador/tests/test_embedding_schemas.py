@@ -46,8 +46,8 @@ def _chunk(**overrides) -> dict:
 
 def test_whole_sample_validates(sample):
     request = IngestRequest.model_validate({"budgets": sample})
-    assert len(request.budgets) == 15
-    assert sum(len(b.components) for b in request.budgets) == 52
+    assert len(request.budgets) == 17
+    assert sum(len(b.components) for b in request.budgets) == 60
 
 
 def test_budget_id_year_mismatch_is_allowed(sample):

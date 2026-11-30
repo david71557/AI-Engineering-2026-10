@@ -13,6 +13,13 @@ Design notes
   only use the fallback when it fails, instead of load-balancing between them.
   When the caller overrides the model per-request, we bypass the Router and
   call ``litellm.completion`` directly — that path has no fallback by design.
+- ``primary_model``/``fallback_model`` are PROPERTIES backed by the runtime
+  config store (Redis, ``app/services/runtime_config.py``): the model can be
+  switched mid-session via ``PUT /api/v1/config/models``. The Router keeps the
+  *initial* (settings) deployments — it is never rebuilt at request time
+  (thread-safety) — so an active runtime override of the primary routes
+  through the direct ``litellm.completion`` path, with the same no-fallback
+  semantics as a per-call ``model_override``.
 
 Observability contract
 ----------------------
@@ -40,6 +47,7 @@ from litellm import Router
 from pydantic import BaseModel, ValidationError
 
 from app.services.cache import EstimationCache
+from app.services.runtime_config import RuntimeModelConfig
 
 log = structlog.get_logger()
 
@@ -114,11 +122,15 @@ class LLMWrapper:
         timeout: int,
         num_retries: int,
         cache: EstimationCache,
+        runtime_config: RuntimeModelConfig | None = None,
     ):
         self.openai_api_key = openai_api_key
         self.anthropic_api_key = anthropic_api_key
-        self.primary_model = primary_model
-        self.fallback_model = fallback_model
+        # Initial (settings) models: they seed the Router deployments and act
+        # as the value when no runtime config store is wired (tests).
+        self._initial_primary_model = primary_model
+        self._initial_fallback_model = fallback_model
+        self._runtime_config = runtime_config
         self.timeout = timeout
         self.num_retries = num_retries
         self.cache = cache
@@ -149,6 +161,24 @@ class LLMWrapper:
             # Required for LiteLLM to honour the per-deployment "order".
             enable_pre_call_checks=True,
         )
+
+    # ------------------------------------------------------------------
+    # Effective models (runtime override > settings default)
+    # ------------------------------------------------------------------
+
+    @property
+    def primary_model(self) -> str:
+        """The model every non-overridden call uses, resolved per call so a
+        runtime override takes effect on the next request."""
+        if self._runtime_config is not None:
+            return self._runtime_config.effective("PRIMARY_MODEL")
+        return self._initial_primary_model
+
+    @property
+    def fallback_model(self) -> str:
+        if self._runtime_config is not None:
+            return self._runtime_config.effective("FALLBACK_MODEL")
+        return self._initial_fallback_model
 
     # ------------------------------------------------------------------
     # Public API
@@ -402,21 +432,33 @@ class LLMWrapper:
 
     def _dispatch(self, *, model_override: str | None, **kwargs: Any) -> Any:
         """Call the Router (with fallback) or LiteLLM directly when the caller
-        wants a specific model."""
+        wants a specific model.
+
+        A runtime primary override behaves like a per-call ``model_override``:
+        the Router deployments are frozen at construction (never rebuilt at
+        request time), so when the effective primary differs from the one the
+        Router was built with, the call goes direct — no automatic fallback.
+        """
         if model_override:
-            api_key = (
-                self.anthropic_api_key
-                if _provider_from_model(model_override) == "anthropic"
-                else self.openai_api_key
-            )
-            return litellm.completion(
-                model=model_override,
-                api_key=api_key,
-                timeout=self.timeout,
-                num_retries=self.num_retries,
-                **kwargs,
-            )
+            return self._direct_completion(model=model_override, **kwargs)
+        effective_primary = self.primary_model
+        if effective_primary != self._initial_primary_model:
+            return self._direct_completion(model=effective_primary, **kwargs)
         return self.router.completion(model="estimator", **kwargs)
+
+    def _direct_completion(self, *, model: str, **kwargs: Any) -> Any:
+        api_key = (
+            self.anthropic_api_key
+            if _provider_from_model(model) == "anthropic"
+            else self.openai_api_key
+        )
+        return litellm.completion(
+            model=model,
+            api_key=api_key,
+            timeout=self.timeout,
+            num_retries=self.num_retries,
+            **kwargs,
+        )
 
     @staticmethod
     def _normalise_response(response: Any, *, latency_ms: int) -> dict[str, Any]:

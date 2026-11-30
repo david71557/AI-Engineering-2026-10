@@ -8,16 +8,28 @@ import redis
 import structlog
 from openai import OpenAI
 
-from app.cache.semantic import EstimationSemanticCache, OpenAIEmbedder
+from app.cache.semantic import EstimationSemanticCache
+from app.cache.semantic import OpenAIEmbedder as SemanticCacheVectorizer
 from app.config import get_settings
+from app.embedding_pipeline.base import Chunker
 from app.embedding_pipeline.chunker import JSONStructuralChunker
 from app.embedding_pipeline.embedder import OpenAIEmbedder
+from app.embedding_pipeline.strategies import (
+    ContextualRetrievalChunker,
+    FixedSizeChunker,
+    HierarchicalChunker,
+    PropositionalChunker,
+    RecursiveChunker,
+    SemanticChunker,
+    SentenceWindowChunker,
+)
 from app.ingestion.catalog import DataCatalog, load_catalog
 from app.ingestion.loaders.filesystem import FileSystemLoader
 from app.ingestion.parsers.registry import ParserRegistry, default_registry
 from app.services.cache import EstimationCache
 from app.services.estimation import EstimationService
 from app.services.llm_wrapper import LLMWrapper
+from app.services.runtime_config import RuntimeModelConfig
 from app.sessions.store import SessionStore
 
 log = structlog.get_logger()
@@ -27,6 +39,17 @@ log = structlog.get_logger()
 def get_cache() -> EstimationCache:
     settings = get_settings()
     return EstimationCache.from_url(settings.REDIS_URL, ttl=settings.CACHE_TTL)
+
+
+@lru_cache
+def get_runtime_config() -> RuntimeModelConfig:
+    """Redis-backed override store for the LLM model knobs (Settings UI).
+
+    The singleton is just the Redis handle — freshness comes from reading
+    Redis on every call, not from rebuilding this object.
+    """
+    settings = get_settings()
+    return RuntimeModelConfig.from_url(settings.REDIS_URL, settings)
 
 
 @lru_cache
@@ -40,6 +63,7 @@ def get_llm_wrapper() -> LLMWrapper:
         timeout=settings.LLM_TIMEOUT,
         num_retries=settings.LLM_RETRIES,
         cache=get_cache(),
+        runtime_config=get_runtime_config(),
     )
 
 
@@ -72,7 +96,7 @@ def get_semantic_cache() -> EstimationSemanticCache | None:
     try:
         return EstimationSemanticCache(
             redis_client=redis.from_url(settings.REDIS_URL, decode_responses=False),
-            vectorizer=OpenAIEmbedder(openai_client, model=settings.EMBEDDING_MODEL),
+            vectorizer=SemanticCacheVectorizer(openai_client, model=settings.EMBEDDING_MODEL),
             threshold=settings.SEMANTIC_CACHE_THRESHOLD,
             ttl=settings.SEMANTIC_CACHE_TTL,
             log_only=settings.SEMANTIC_CACHE_LOG_ONLY,
@@ -106,6 +130,98 @@ def get_embedder() -> OpenAIEmbedder | None:
 
 
 @lru_cache
+def get_anthropic_client():
+    """Lazy Anthropic client (Contextual Retrieval). ``None`` without a key."""
+    settings = get_settings()
+    if not settings.ANTHROPIC_API_KEY:
+        return None
+    import anthropic
+
+    return anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+
+
+# --- Session 7 live: one factory per chunking strategy ----------------------
+# The no-API strategies are plain singletons. The LLM-backed ones raise a clear
+# RuntimeError if their key is missing; /embeddings/compare maps that to a 500.
+
+
+@lru_cache
+def get_fixed_size_chunker() -> FixedSizeChunker:
+    return FixedSizeChunker()
+
+
+@lru_cache
+def get_recursive_chunker() -> RecursiveChunker:
+    return RecursiveChunker()
+
+
+@lru_cache
+def get_sentence_window_chunker() -> SentenceWindowChunker:
+    return SentenceWindowChunker()
+
+
+@lru_cache
+def get_hierarchical_chunker() -> HierarchicalChunker:
+    return HierarchicalChunker()
+
+
+@lru_cache
+def get_semantic_chunker() -> SemanticChunker:
+    settings = get_settings()
+    # SemanticChunker raises a clear error if the OpenAI key is missing.
+    return SemanticChunker(api_key=settings.OPENAI_API_KEY, model=settings.EMBEDDING_MODEL)
+
+
+# NOT @lru_cache: these chunkers are rebuilt per comparison (construction is
+# cheap — the underlying API clients stay singletons) so a runtime model
+# override takes effect on the next comparison.
+def get_propositional_chunker() -> PropositionalChunker:
+    client = get_openai_client()
+    if client is None:
+        raise RuntimeError("PropositionalChunker requires OPENAI_API_KEY.")
+    model = get_runtime_config().effective("PROPOSITIONAL_CHUNKER_MODEL")
+    return PropositionalChunker(client=client, model=model)
+
+
+def get_contextual_retrieval_chunker() -> ContextualRetrievalChunker:
+    client = get_anthropic_client()
+    if client is None:
+        raise RuntimeError("ContextualRetrievalChunker requires ANTHROPIC_API_KEY.")
+    model = get_runtime_config().effective("CONTEXTUAL_CHUNKER_MODEL")
+    return ContextualRetrievalChunker(client=client, model=model)
+
+
+# Registry: strategy name → factory. ``structural`` reuses ``get_chunker``.
+# Order is the canonical comparison order used by "all".
+CHUNKER_FACTORIES = {
+    "structural": get_chunker,
+    "fixed_size": get_fixed_size_chunker,
+    "recursive": get_recursive_chunker,
+    "sentence_window": get_sentence_window_chunker,
+    "semantic": get_semantic_chunker,
+    "propositional": get_propositional_chunker,
+    "contextual_retrieval": get_contextual_retrieval_chunker,
+    "hierarchical": get_hierarchical_chunker,
+}
+ALL_STRATEGIES = list(CHUNKER_FACTORIES)
+
+
+def build_chunkers(names: list[str]) -> list[Chunker]:
+    """Instantiate the requested chunkers by name.
+
+    Raises ``KeyError`` for an unknown strategy and ``RuntimeError`` for a
+    strategy whose API key is missing (both mapped to HTTP errors by the router).
+    """
+    chunkers: list[Chunker] = []
+    for name in names:
+        factory = CHUNKER_FACTORIES.get(name)
+        if factory is None:
+            raise KeyError(name)
+        chunkers.append(factory())
+    return chunkers
+
+
+@lru_cache
 def get_session_store() -> SessionStore:
     """In-memory store of conversational sessions. Singleton per worker.
 
@@ -131,6 +247,7 @@ def get_estimation_service() -> EstimationService:
         anchor_detection_mode=settings.ANCHOR_DETECTION_MODE,
         critic_model=settings.CRITIC_MODEL,
         boss_max_iterations=settings.BOSS_MAX_ITERATIONS,
+        runtime_config=get_runtime_config(),
     )
 
 

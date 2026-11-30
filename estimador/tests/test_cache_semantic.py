@@ -223,3 +223,15 @@ def test_openai_embedder_uses_shared_client() -> None:
     client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
     assert OpenAIEmbedder(client, model="text-embedding-3-small").embed("hello") == [0.5] * 3
     assert calls == [("text-embedding-3-small", "hello")]
+
+
+def test_bucket_is_partitioned_by_model():
+    """Runtime model switches must never serve another model's answer."""
+    from app.cache.semantic import EstimationSemanticCache
+
+    request = _valid_request()
+    base = EstimationSemanticCache.bucket_for(request, prompt_version="v1")
+    mini = EstimationSemanticCache.bucket_for(request, prompt_version="v1", model="gpt-4o-mini")
+    big = EstimationSemanticCache.bucket_for(request, prompt_version="v1", model="gpt-4o")
+    assert mini == f"{base}:gpt-4o-mini"
+    assert len({base, mini, big}) == 3

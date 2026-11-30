@@ -10,6 +10,8 @@ Servicio FastAPI que genera estimaciones de proyectos software con un LLM, y un 
 - **Cachés** exacta y semántica en Redis Stack (solo en el endpoint transaccional).
 - **Sesiones conversacionales** (Sesión 5): memoria multi-turno y adjuntos PDF/Word en `/sessions`. Ver [más abajo](#sesión-5--memoria-conversacional-y-adjuntos).
 - **Memoria comprimida, tier dinámico y Actor-Critic-Boss** (Sesión 5, directo): anclas heurísticas, resumen acumulativo, audiencia derivada en cada turno y revisión con un crítico independiente. Ver [más abajo](#compresión-tier-dinámico-y-actor-critic-boss).
+- **Pipeline de embeddings y comparativa de chunking** (Sesión 7): `POST /embeddings/ingest`, ocho estrategias de chunking tras una interfaz común y `POST /embeddings/compare`. Ver [más abajo](#sesión-7--pipeline-de-embeddings).
+- **Modelos configurables en runtime**: `GET/PUT /api/v1/config/models` cambia los modelos sin tocar `.env` ni reiniciar. Ver [más abajo](#configuración-de-modelos-en-runtime).
 
 ## Requisitos
 
@@ -373,7 +375,7 @@ curl -s -X POST http://localhost:8000/embeddings/ingest \
   -d "{\"budgets\": $(cat data/budgets_sample.json)}" | python -m json.tool | head -40
 ```
 
-Con el sample: 15 presupuestos → 52 chunks → ~4.1k tokens → coste estimado ~$0.00008.
+Con el sample: 17 presupuestos → 60 chunks. Los 15 primeros (52 chunks, ~4.1k tokens, ~$0.00008) son el corpus del pre-ejercicio; `BUD-2024-016` (un componente "obeso" de ~1.4k tokens) y `BUD-2024-017` (tickets de una línea, chunks "huérfanos") se añadieron en el directo para que la comparativa de estrategias muestre los casos degenerados. En la copia de estimador, el `total_estimated_hours` de `BUD-2024-017` se corrigió a 140 (estimator7 trae 160, que no cuadra con la suma de sus componentes y el validador de `Budget` lo rechaza).
 
 ### Script CLI `compare.py`
 
@@ -407,7 +409,102 @@ En PowerShell, sustituye `\` por un backtick (`` ` ``) al final de cada línea, 
 
 Los resultados de las tres parejas de validación del enunciado (A cercana 0.5957, B no relacionada 0.1920, C genérica 0.5407) y su comentario están en [`app/embedding_pipeline/SANITY_CHECK.md`](app/embedding_pipeline/SANITY_CHECK.md).
 
+### Comparativa de estrategias de chunking (sesión en vivo)
+
+Ocho estrategias tras una interfaz común (`app/embedding_pipeline/base.py::Chunker`). Todas trocean **la misma representación textual** del corpus (helpers `render_component_text` / `serialize_budget` de `chunker.py`), cuentan tokens con el tokenizer del modelo de embeddings y emiten el mismo evento `chunking_done` (`n_chunks`, `extra_api_calls`, `extra_cost_usd`, `latency_ms`).
+
+| Estrategia | Dónde | Idea | Coste extra en ingesta |
+|---|---|---|---|
+| `structural` | `chunker.py` | 1 componente = 1 chunk + cabecera del presupuesto | — |
+| `fixed_size` | `strategies/fixed_size.py` | ventana de 512 tokens, solape 80; ignora fronteras (baseline) | — |
+| `recursive` | `strategies/recursive.py` | separadores párrafo → línea → frase → palabra (LangChain) | — |
+| `sentence_window` | `strategies/sentence_window.py` | indexa frases, devuelve ±2 frases en `metadata.window_text` (NLTK) | — |
+| `semantic` | `strategies/semantic.py` | corta donde cae la similitud entre frases (percentil 95) | 1 pasada de embeddings |
+| `propositional` | `strategies/propositional.py` | un LLM descompone cada componente en proposiciones atómicas | 1 llamada LLM por componente |
+| `contextual_retrieval` | `strategies/contextual_retrieval.py` | Claude genera un contexto que sitúa el chunk en su presupuesto (prompt caching del documento padre) | 1 llamada LLM por componente |
+| `hierarchical` | `strategies/hierarchical.py` | padres (presupuesto entero) + hijos (componentes) con `parent_chunk_id` | — |
+
+El comparador (`comparison.py::ChunkingComparator`) trocea cada estrategia **una sola vez** (memoizado) y devuelve dos señales informales: estadísticos del corpus (nº de chunks, distribución de tokens min/p50/p95/max, huérfanos < 20 tokens, obesos > 800 tokens, coste y tiempo de ingesta) y el top-k por similitud coseno para un conjunto fijo de consultas (`data/test_queries.json`). Coseno y percentiles son stdlib (`similarity.py`).
+
+```
+POST /embeddings/compare
+  Input:  {"budgets": [...], "queries": [...], "strategies": [...], "top_k": 3}
+          strategies vacío = las 8; top_k entre 1 y 10
+  Output: {"stats_per_strategy": {...}, "queries_per_strategy": {...}}
+  200 · 400 estrategia desconocida · 422 validación · 500 sin API key / error de embeddings
+```
+
+CLI del comparador (`scripts/compare_chunkers.py`), que carga `data/budgets_sample.json` + `data/test_queries.json`:
+
+```bash
+# Solo estadísticos de las estrategias sin API (no necesita API key)
+uv run python scripts/compare_chunkers.py --strategies structural,fixed_size,recursive,sentence_window,hierarchical --show-stats
+
+# Estadísticos + coste de todas las estrategias
+uv run python scripts/compare_chunkers.py --strategies all --queries all --show-stats --show-cost
+
+# Top-k de una consulta para dos estrategias (con --resolve-parents muestra el padre)
+uv run python scripts/compare_chunkers.py --strategies sentence-window,structural \
+  --queries "OAuth authentication for fintech mobile app" --show-top-k 3
+
+# Comparar dimensiones del modelo (1536 vs 768 / Matryoshka, parámetro `dimensions`)
+uv run python scripts/compare_chunkers.py --models small-1536,small-768
+
+# Generar el reporte de respaldo
+uv run python scripts/compare_chunkers.py --strategies all --queries all \
+  --show-stats --show-cost --output app/embedding_pipeline/COMPARISON_REPORT.md
+```
+
+Estadísticos reales de las estrategias sin API sobre el sample:
+
+```
+strategy         n_chunks  min  p50    p95    max   orphans  obese
+structural       60        57   78.0   96.5   1391  0        1
+fixed_size       63        57   79.0   108.7  512   0        0
+recursive        23        10   183.0  488.5  494   1        0
+sentence_window  78        3    21.0   82.0   101   34       0
+hierarchical     77        57   81.0   231.8  1466  0        2
+```
+
+`semantic`, `propositional` y `contextual_retrieval` llaman a APIs externas durante la ingesta (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) y reportan su coste. Los modelos de `propositional` (`PROPOSITIONAL_CHUNKER_MODEL`, por defecto `gpt-4o-mini`) y `contextual_retrieval` (`CONTEXTUAL_CHUNKER_MODEL`, por defecto `claude-sonnet-4-5`) se pueden cambiar en runtime. `sentence_window` descarga `punkt_tab` de NLTK la primera vez.
+
+Diferencias con estimator7:
+
+- **Sin Instructor**: no se puede instalar junto a `openai>=3`, así que `propositional` pide un JSON Schema (`response_format`) y lo valida con Pydantic, igual que el `LLMWrapper`. Si la llamada falla o el JSON no valida, el componente se conserva entero como un único chunk.
+- **El nombre del cliente nunca se embebe**: `serialize_budget` usa la misma cabecera que el chunker estructural (proyecto, sector, año, tecnología), sin `client_metadata.name`.
+- **`chunk_id` sigue siendo trazable**: el validador de `Chunk` exige `{budget_id}::{localizador}[::…]` (p. ej. `BUD-2024-001::AUTH-001::p0`, `BUD-2024-001::parent`, `BUD-2024-001::r3`).
+
 ### Dependencias y scope
 
-- Nueva dependencia: `tiktoken>=0.7.0` (antes solo llegaba de forma transitiva vía `litellm`). `openai` ya estaba (`>=3.35.1`). No se añade numpy ni scikit-learn para este módulo; la coseno es stdlib. (`numpy` sigue en el proyecto desde la Sesión 04 por la caché semántica.)
-- **Fuera de scope** (lo veremos en directo): otras estrategias de chunking (recursive, semantic, hierarchical, late, contextual retrieval), comparativa de modelos de embeddings, enriquecimiento con LLM, persistencia vectorial y retrieval.
+- Pre-ejercicio: `tiktoken>=0.7.0` (antes solo llegaba de forma transitiva vía `litellm`). `openai` ya estaba (`>=3.35.1`).
+- Directo: `anthropic`, `langchain-text-splitters`, `langchain-experimental`, `langchain-openai`, `nltk`; `fakeredis` como dependencia de desarrollo. No se añade scikit-learn ni `sentence-transformers`; la coseno y los percentiles son stdlib. (`numpy` sigue en el proyecto desde la Sesión 04 por la caché semántica.)
+- **Late chunking** se trata solo como concepto (requiere modelos con embeddings a nivel de token).
+- **Fuera de scope** → **Sesión 08**: persistencia vectorial (pgvector), retrieval real y métricas formales de retrieval (recall@k, NDCG).
+
+## Configuración de modelos en runtime
+
+Los modelos (`PRIMARY_MODEL`, `FALLBACK_MODEL`, `CRITIC_MODEL`, `METADATA_EXTRACTOR_MODEL`, `COMPRESSION_MODEL`, `PROPOSITIONAL_CHUNKER_MODEL`, `CONTEXTUAL_CHUNKER_MODEL`) se pueden **cambiar en caliente** sin tocar `.env` ni recrear contenedores.
+
+```
+GET /api/v1/config/models
+  → {"models": {KEY: {"effective", "default", "overridden"}},
+     "available_models": [...], "embedding_model": "...", "embedding_model_note": "..."}
+
+PUT /api/v1/config/models
+  Body: {"models": {"PRIMARY_MODEL": "gpt-4o", "CRITIC_MODEL": null}}   # null = volver al .env
+  → mismo shape que el GET
+  422 key desconocida / modelo fuera de catálogo · 400 modelo sin API key · 503 Redis caído
+```
+
+Cómo funciona (`app/services/runtime_config.py`):
+
+- Los overrides viven en un hash de Redis (`estimator:runtime_config`): sobreviven a `--reload` y reinicios, y todos los workers los ven al instante. `.env` sigue siendo la capa de valores por defecto. Si Redis cae, las lecturas vuelven a los valores del `.env` y las escrituras devuelven 503.
+- El wrapper y el servicio resuelven el modelo **en cada llamada** (`LLMWrapper.primary_model` es una propiedad), así que el cambio se aplica en la siguiente petición. El catálogo (`AVAILABLE_MODELS`) se filtra por las API keys configuradas. El PUT es todo o nada: si una entrada no es válida, no se aplica ninguna.
+- Con un override del primario activo no hay fallback automático de proveedor (misma semántica que `model_override`: llamada directa, sin Router).
+- Las cachés se particionan por modelo: la exacta ya lo hacía y la semántica incluye ahora el modelo en su bucket, así que cambiar de modelo nunca sirve respuestas generadas por otro.
+- `EMBEDDING_MODEL` queda fuera a propósito: cambiarlo invalidaría todos los vectores almacenados.
+
+```bash
+http PUT :8000/api/v1/config/models models:='{"PRIMARY_MODEL": "gpt-4o"}'
+http PUT :8000/api/v1/config/models models:='{"PRIMARY_MODEL": null}'
+```

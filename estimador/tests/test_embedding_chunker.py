@@ -34,7 +34,7 @@ def chunks(budgets) -> list[Chunk]:
 
 
 def test_one_chunk_per_component(budgets, chunks):
-    assert len(chunks) == sum(len(b.components) for b in budgets) == 52
+    assert len(chunks) == sum(len(b.components) for b in budgets) == 60
 
 
 def test_order_follows_budgets_then_components(budgets, chunks):

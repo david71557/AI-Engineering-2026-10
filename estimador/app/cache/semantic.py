@@ -9,6 +9,10 @@ Two requests are considered the same when:
    so the estimation should be different too. ``refs`` is a fingerprint of the
    reference projects (``none`` without them): they are rendered into the
    prompt and change the calibration, so they must split the bucket as well.
+   When the caller passes the active ``model`` it is appended to the bucket
+   (like the exact cache key): now that the primary model can change at
+   runtime (``PUT /api/v1/config/models``), a hit produced by one model must
+   never be served while another one is active.
 
 2. The cosine similarity of their description embeddings is at least
    ``threshold``.
@@ -117,31 +121,36 @@ class EstimationSemanticCache:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def bucket_for(request: EstimationRequest, prompt_version: str) -> str:
-        return (
+    def bucket_for(
+        request: EstimationRequest, prompt_version: str, model: str | None = None
+    ) -> str:
+        bucket = (
             f"{prompt_version}"
             f":{request.project_type.value}"
             f":{request.detail_level.value}"
             f":{request.output_format.value}"
             f":{_references_fingerprint(request)}"
         )
+        return f"{bucket}:{model}" if model else bucket
 
     # ------------------------------------------------------------------
     # Lookup / store
     # ------------------------------------------------------------------
 
-    def lookup(self, request: EstimationRequest, prompt_version: str) -> EstimationResult | None:
-        hit = self.lookup_with_similarity(request, prompt_version)
+    def lookup(
+        self, request: EstimationRequest, prompt_version: str, model: str | None = None
+    ) -> EstimationResult | None:
+        hit = self.lookup_with_similarity(request, prompt_version, model=model)
         return hit[0] if hit else None
 
     def lookup_with_similarity(
-        self, request: EstimationRequest, prompt_version: str
+        self, request: EstimationRequest, prompt_version: str, model: str | None = None
     ) -> tuple[EstimationResult, float] | None:
         """Like ``lookup`` but also returns the similarity, so the API can report it."""
         from redisvl.query import VectorQuery
         from redisvl.query.filter import Tag
 
-        bucket = self.bucket_for(request, prompt_version)
+        bucket = self.bucket_for(request, prompt_version, model)
         try:
             embedding = self.vectorizer.embed(request.description)
             query = VectorQuery(
@@ -196,8 +205,9 @@ class EstimationSemanticCache:
         request: EstimationRequest,
         result: EstimationResult,
         prompt_version: str,
+        model: str | None = None,
     ) -> None:
-        bucket = self.bucket_for(request, prompt_version)
+        bucket = self.bucket_for(request, prompt_version, model)
         try:
             embedding = self.vectorizer.embed(request.description)
             payload = [

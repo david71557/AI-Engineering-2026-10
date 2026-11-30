@@ -82,12 +82,14 @@ class FakeSemanticCache:
         self.lookups: list[tuple] = []
         self.stored: list[tuple] = []
 
-    def lookup_with_similarity(self, request, prompt_version):
+    def lookup_with_similarity(self, request, prompt_version, model=None):
         self.lookups.append((request, prompt_version))
+        self.lookup_models = getattr(self, "lookup_models", []) + [model]
         return self.hit
 
-    def store(self, request, result, prompt_version):
+    def store(self, request, result, prompt_version, model=None):
         self.stored.append((request, result, prompt_version))
+        self.store_models = getattr(self, "store_models", []) + [model]
 
 
 @pytest.fixture

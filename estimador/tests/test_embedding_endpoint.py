@@ -55,8 +55,8 @@ def test_ingest_200_with_full_sample(client_with, sample):
     assert response.status_code == 200, response.text
     body = response.json()
 
-    assert len(body["chunks"]) == 52
-    assert len(fake.received) == 52  # chunker → embedder in one pass
+    assert len(body["chunks"]) == 60
+    assert len(fake.received) == 60  # chunker → embedder in one pass
     first = body["chunks"][0]
     assert first["chunk_id"] == "BUD-2024-001::AUTH-001"
     assert first["embedding"] == [0.1, 0.2, 0.3]
@@ -65,8 +65,8 @@ def test_ingest_200_with_full_sample(client_with, sample):
     stats = body["stats"]
     total_tokens = sum(c["token_count"] for c in body["chunks"])
     assert stats == {
-        "total_budgets": 15,
-        "total_chunks": 52,
+        "total_budgets": 17,
+        "total_chunks": 60,
         "total_tokens": total_tokens,
         "estimated_cost_usd": pytest.approx(estimated_cost_usd(total_tokens)),
     }

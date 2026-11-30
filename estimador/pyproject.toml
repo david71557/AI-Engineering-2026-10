@@ -39,10 +39,21 @@ dependencies = [
     # only present transitively via litellm; declared explicitly now.
     # No numpy / scikit-learn for this module: cosine is computed with stdlib.
     "tiktoken>=0.7.0",
+    # Session 7 live — chunking strategies comparison. anthropic powers
+    # Contextual Retrieval; langchain-* the recursive / semantic splitters;
+    # nltk the sentence-window tokenizer (punkt_tab, lazy download).
+    # Instructor is NOT used (incompatible with openai>=3): the propositional
+    # chunker validates a JSON-schema response with Pydantic instead.
+    "anthropic>=0.40",
+    "langchain-text-splitters>=0.3.0",
+    "langchain-experimental>=0.3.0",
+    "langchain-openai>=0.2.0",
+    "nltk>=3.9",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis>=2.20",
     "fpdf2>=2.7",
     "pytest>=9.2.0",
 ]

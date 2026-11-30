@@ -5,6 +5,7 @@ import structlog
 from fastapi import FastAPI
 
 from app.embedding_pipeline.router import router as embeddings_router
+from app.routers import config as config_router
 from app.routers import estimations, ingestion, sessions
 
 
@@ -39,6 +40,7 @@ app.include_router(estimations.router)
 app.include_router(sessions.router)
 app.include_router(ingestion.router)
 app.include_router(embeddings_router)
+app.include_router(config_router.router)
 
 
 @app.get("/health")

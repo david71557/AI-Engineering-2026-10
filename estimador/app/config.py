@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     FALLBACK_MODEL: str = "claude-haiku-4-5-20251001"
     LLM_TIMEOUT: int = 30
     LLM_RETRIES: int = 2
+    # Catalog of models selectable at runtime via PUT /api/v1/config/models
+    # (kept aligned with MODEL_COSTS in app/services/llm_wrapper.py). The
+    # endpoint filters this list by the API keys actually configured.
+    AVAILABLE_MODELS: list[str] = [
+        "gpt-4o-mini",
+        "gpt-4o",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5",
+    ]
 
     REDIS_URL: str = "redis://localhost:6379"
     CACHE_TTL: int = 86400
@@ -84,6 +93,15 @@ class Settings(BaseSettings):
     PSEUDONYM_FAKER_LOCALE: str = "es_ES"
     # HMAC salt. Stored in env so it can be rotated independently of the code.
     PSEUDONYM_HASH_SALT: str = "change-me-in-prod"
+
+    # --- Session 7 live fields (chunking strategies that call external APIs) ---
+    # LLM that decomposes a component into atomic propositions (one call per
+    # component). A small/cheap model is enough. Runtime-overridable.
+    PROPOSITIONAL_CHUNKER_MODEL: str = "gpt-4o-mini"
+    # Claude model used by Contextual Retrieval to situate each chunk inside its
+    # parent budget. Prompt caching makes the (large) parent document cheap to
+    # reuse across the chunks of the same budget. Runtime-overridable.
+    CONTEXTUAL_CHUNKER_MODEL: str = "claude-sonnet-4-5"
 
     @model_validator(mode="after")
     def validate_at_least_one_api_key(self) -> "Settings":

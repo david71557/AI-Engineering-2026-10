@@ -115,6 +115,7 @@ class EstimationService:
         anchor_detection_mode: str = "heuristic",
         critic_model: str = "gpt-4o-mini",
         boss_max_iterations: int = 3,
+        runtime_config: Any | None = None,
     ) -> None:
         self.llm_wrapper = llm_wrapper
         self.exact_cache = exact_cache
@@ -127,6 +128,28 @@ class EstimationService:
         self.anchor_detection_mode = anchor_detection_mode
         self.critic_model = critic_model
         self.boss_max_iterations = boss_max_iterations
+        # Optional Redis-backed override store (app/services/runtime_config.py).
+        # When wired, the auxiliary models are resolved per call so a change via
+        # PUT /api/v1/config/models applies on the next request.
+        self._runtime_config = runtime_config
+
+    # ------------------------------------------------------------------
+    # Effective auxiliary models (runtime override > constructor default)
+    # ------------------------------------------------------------------
+
+    def _effective_model(self, key: str, default: str) -> str:
+        if self._runtime_config is not None:
+            return self._runtime_config.effective(key)
+        return default
+
+    def _metadata_extractor_model(self) -> str:
+        return self._effective_model("METADATA_EXTRACTOR_MODEL", self.metadata_extractor_model)
+
+    def _compression_model(self) -> str:
+        return self._effective_model("COMPRESSION_MODEL", self.compression_model)
+
+    def _critic_model(self) -> str:
+        return self._effective_model("CRITIC_MODEL", self.critic_model)
 
     def estimate(self, request: EstimationRequest, prompt_version: str | None = None) -> EstimationResponse:
         version = prompt_version or self.prompt_version
@@ -136,7 +159,11 @@ class EstimationService:
         check_input(_user_supplied_text(request), openai_client=self.openai_client)
 
         # 2. Exact-match cache lookup.
-        cache_key = _exact_cache_key(request, version, self.llm_wrapper.primary_model)
+        # The primary model is resolved ONCE per request (it can change at
+        # runtime) and partitions both caches: an answer produced by one model
+        # is never served while another one is active.
+        model = self.llm_wrapper.primary_model
+        cache_key = _exact_cache_key(request, version, model)
         cached = self._read_exact(cache_key)
         if cached:
             result, meta = cached
@@ -145,7 +172,7 @@ class EstimationService:
 
         # 3. Semantic cache lookup.
         if self.semantic_cache is not None:
-            semantic_hit = self.semantic_cache.lookup_with_similarity(request, version)
+            semantic_hit = self.semantic_cache.lookup_with_similarity(request, version, model=model)
             if semantic_hit is not None:
                 result, similarity = semantic_hit
                 log.info("estimation_cache_hit", kind="semantic", similarity=round(similarity, 4))
@@ -192,7 +219,7 @@ class EstimationService:
             {"result": result.model_dump(mode="json"), "prompt_version": version, "meta": meta},
         )
         if self.semantic_cache is not None:
-            self.semantic_cache.store(request, result, version)
+            self.semantic_cache.store(request, result, version, model=model)
 
         # 8. Return.
         return _response(result, version, meta, cache_type=None)
@@ -362,7 +389,7 @@ class EstimationService:
             )
             return enforce_scope_response(draft)
 
-        critic = Critic(llm_wrapper=self.llm_wrapper, model=self.critic_model)
+        critic = Critic(llm_wrapper=self.llm_wrapper, model=self._critic_model())
         baseline = session.last_estimate
 
         def _critic(draft: EstimationResult) -> CriticFeedback:
@@ -444,7 +471,7 @@ class EstimationService:
         apply_compression(
             session.history,
             llm_wrapper=self.llm_wrapper,
-            compression_model=self.compression_model,
+            compression_model=self._compression_model(),
             anchor_detection_mode=self.anchor_detection_mode,
         )
         session.last_estimate = result
@@ -453,7 +480,7 @@ class EstimationService:
             transcript=transcript,
             result=result,
             llm_wrapper=self.llm_wrapper,
-            model=self.metadata_extractor_model,
+            model=self._metadata_extractor_model(),
         )
         return session.turn_count
 

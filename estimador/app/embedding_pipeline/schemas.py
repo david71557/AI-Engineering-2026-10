@@ -35,6 +35,10 @@ COUNTRY_PATTERN = r"^[A-Z]{2}$"                   # ISO 3166-1 alpha-2, e.g. ES
 # main_technology is an OPEN set (new stacks appear), but normalized: snake_case.
 TECHNOLOGY_PATTERN = r"^[a-z0-9]+(_[a-z0-9]+)*$"  # e.g. ruby_on_rails
 CHUNK_ID_SEPARATOR = "::"
+# Each chunk_id segment after the budget_id: a component_id (structural), or a
+# strategy-specific locator — "p0" (fixed_size part), "r3" (recursive), "sem1"
+# (semantic), "s2" (sentence), "prop0" (proposition), "parent" (hierarchical).
+CHUNK_SEGMENT_PATTERN = r"^[A-Za-z0-9_-]+$"
 
 # Filterable metadata values must be scalars: that is what a vector DB can
 # index and filter on (Session 8). Nested structures are a modelling smell.
@@ -161,7 +165,13 @@ class Chunk(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    chunk_id: str = Field(description="Traceable id, format '{budget_id}::{component_id}'.")
+    chunk_id: str = Field(
+        description=(
+            "Traceable id, '{budget_id}::{locator}[::{locator}...]'. The structural "
+            "chunker uses '{budget_id}::{component_id}'; other strategies append "
+            "their own locator (part, sentence, proposition, parent...)."
+        )
+    )
     text: str = Field(min_length=1, description="Embeddable text: parent context + component.")
     metadata: dict[str, MetadataValue] = Field(
         default_factory=dict, description="Filterable, non-embedded scalar fields."
@@ -171,14 +181,18 @@ class Chunk(BaseModel):
     @field_validator("chunk_id")
     @classmethod
     def _chunk_id_traceable(cls, value: str) -> str:
-        budget_id, sep, component_id = value.partition(CHUNK_ID_SEPARATOR)
+        # Every chunk must be traceable back to its budget (the first segment);
+        # the rest are non-empty locators. A single ':' or a missing budget id
+        # is rejected.
+        budget_id, *locators = value.split(CHUNK_ID_SEPARATOR)
         if (
-            not sep
+            not locators
             or not re.fullmatch(BUDGET_ID_PATTERN, budget_id)
-            or not re.fullmatch(COMPONENT_ID_PATTERN, component_id)
+            or not all(re.fullmatch(CHUNK_SEGMENT_PATTERN, part) for part in locators)
         ):
             raise ValueError(
-                f"chunk_id {value!r} must be '{{budget_id}}{CHUNK_ID_SEPARATOR}{{component_id}}'"
+                f"chunk_id {value!r} must be '{{budget_id}}{CHUNK_ID_SEPARATOR}{{locator}}'"
+                f" (e.g. '{{budget_id}}{CHUNK_ID_SEPARATOR}{{component_id}}')"
             )
         return value
 
