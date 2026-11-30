@@ -481,6 +481,38 @@ Diferencias con estimator7:
 - **Late chunking** se trata solo como concepto (requiere modelos con embeddings a nivel de token).
 - **Fuera de scope** → **Sesión 08**: persistencia vectorial (pgvector), retrieval real y métricas formales de retrieval (recall@k, NDCG).
 
+## Sesión 8 — Almacén vectorial con pgvector
+
+Los chunks y sus embeddings se persisten en el mismo Postgres de la Sesión 6 (`estimator-postgres`, imagen `pgvector/pgvector:pg16`, puerto 5433 en el host). Dependencias nuevas: `asyncpg` (driver async) y `pgvector` (tipo `vector` y operadores de distancia en SQLAlchemy). `sqlalchemy` y `alembic` ya estaban.
+
+### Esquema (migración `0002_session8_pgvector`)
+
+La guía la llama "primera migración" (`0001_initial_schema`), pero aquí la 0001 ya contiene las tablas de la Sesión 6. Por eso, igual que en estimator8, el esquema de la Sesión 8 se encadena como 0002. Los modelos ORM equivalentes están en `app/embedding_pipeline/store/models.py` (`DocumentRow`, `ChunkRow`) y `alembic check` confirma que no hay diferencias con la base de datos.
+
+```
+documents (id, source_path, document_type, ingested_at, metadata JSONB)
+    1 ──< N
+chunks    (id, document_id → documents.id ON DELETE CASCADE, chunk_type, content,
+           embedding vector(1536) NULL, metadata JSONB, created_at)
+```
+
+Índices: `ix_documents_source_path`, `ix_chunks_document_id`, `ix_chunks_chunk_type` y `ix_chunks_metadata_gin` (GIN sobre el JSONB).
+
+```bash
+docker compose run --rm estimator alembic upgrade head
+```
+
+### Decisiones de diseño
+
+- **Dos tablas en vez de una.** Un presupuesto produce N chunks. Con una sola tabla, la metadata del documento se duplicaría en cada fila y se perdería la integridad referencial: nada impediría que dos chunks del mismo presupuesto discreparan en su origen o fecha. Con `documents` → `chunks` y `ON DELETE CASCADE`, borrar un presupuesto borra automáticamente todos sus chunks (comprobado en la base de datos).
+- **`metadata` JSONB en ambas tablas.** Lo estable va en columnas tipadas (tipo de documento, tipo de chunk, fechas). Lo variable, o lo que el chunker puede enriquecer (sector, tecnologías, horas, tags, alcance), va en JSONB. El índice GIN permite filtrar por claves arbitrarias (`metadata @> '{"client_sector": "finance"}'`) sin una migración por cada clave nueva.
+- **`vector(1536)` fijo.** Es la dimensionalidad de `text-embedding-3-small`. Está en el esquema y no en la configuración porque cambiarla obliga a re-embeber todo el corpus. Por eso `EMBEDDING_MODEL` tampoco se puede cambiar en runtime.
+- **`embedding` nullable.** Permite insertar el chunk en una transacción y rellenar el vector después si el cálculo falla (ingesta asíncrona en sesiones posteriores). En esta sesión chunk y embedding se ingestan juntos, de forma atómica.
+- **Sin índice vectorial, a propósito.** El escaneo secuencial es la línea base contra la que el directo medirá el efecto de HNSW. Los índices no vectoriales (FK, `chunk_type`, GIN) sí se crean porque son higiene relacional normal.
+- **`ix_documents_source_path` no es único**, tal como pide el enunciado.
+- **El `downgrade` no elimina la extensión `vector`**: es una operación de todo el clúster que podría romper otros objetos, y volver a crearla es gratis (`IF NOT EXISTS`).
+- **Alembic sigue siendo síncrono (psycopg).** `env.py` registra el tipo `vector` (`ischema_names["vector"] = Vector`) para que `alembic check` reconozca esas columnas. El almacén async calculará su URL `asyncpg` a partir del mismo `DATABASE_URL`.
+
 ## Configuración de modelos en runtime
 
 Los modelos (`PRIMARY_MODEL`, `FALLBACK_MODEL`, `CRITIC_MODEL`, `METADATA_EXTRACTOR_MODEL`, `COMPRESSION_MODEL`, `PROPOSITIONAL_CHUNKER_MODEL`, `CONTEXTUAL_CHUNKER_MODEL`) se pueden **cambiar en caliente** sin tocar `.env` ni recrear contenedores.
