@@ -219,48 +219,33 @@ class EmbeddedChunk(Chunk):
 
 
 class IngestRequest(BaseModel):
-    """Payload for ``POST /embeddings/ingest``."""
+    """Payload for ``POST /embeddings/ingest`` (Session 8: persisting contract).
 
-    model_config = ConfigDict(extra="forbid")
+    One request = one document. ``content`` is the full budget JSON, validated
+    against :class:`Budget` so a malformed document fails with a 422 before
+    touching the database or the embeddings API.
+    """
 
-    budgets: list[Budget] = Field(min_length=1, description="Budgets to chunk and embed.")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    @model_validator(mode="after")
-    def _budget_ids_unique(self) -> "IngestRequest":
-        ids = [b.budget_id for b in self.budgets]
-        duplicates = sorted({i for i in ids if ids.count(i) > 1})
-        if duplicates:
-            # Same budget twice → colliding chunk_ids and double-billed tokens.
-            raise ValueError(f"duplicate budget_id(s) in request: {duplicates}")
-        return self
-
-
-class IngestStats(BaseModel):
-    """Aggregate counters returned with an ingest response."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    total_budgets: int = Field(ge=0)
-    total_chunks: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
-    estimated_cost_usd: float = Field(ge=0.0)
+    source_path: str = Field(
+        min_length=1, description="Provenance of the document, unique per ingest."
+    )
+    document_type: str = Field(
+        min_length=1, max_length=50, description="Document family, e.g. 'historical_budget'."
+    )
+    content: Budget = Field(description="Full budget JSON, as produced upstream.")
 
 
 class IngestResponse(BaseModel):
-    """Response for ``POST /embeddings/ingest``."""
+    """Response for ``POST /embeddings/ingest``: identifiers + ingest metrics.
+
+    Vectors no longer travel over HTTP — they are persisted in pgvector.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    chunks: list[EmbeddedChunk]
-    stats: IngestStats
-
-    @model_validator(mode="after")
-    def _stats_match_chunks(self) -> "IngestResponse":
-        if self.stats.total_chunks != len(self.chunks):
-            raise ValueError(
-                f"stats.total_chunks={self.stats.total_chunks} but {len(self.chunks)} chunks"
-            )
-        token_sum = sum(c.token_count for c in self.chunks)
-        if self.stats.total_tokens != token_sum:
-            raise ValueError(f"stats.total_tokens={self.stats.total_tokens} but chunks sum {token_sum}")
-        return self
+    document_id: int = Field(description="Primary key of the persisted document.")
+    chunks_created: int = Field(ge=0, description="Chunks persisted for this document.")
+    embedding_dimension: int = Field(ge=0, description="Dimensionality of the stored vectors.")
+    ingestion_time_ms: int = Field(ge=0, description="Wall-clock ingest time.")

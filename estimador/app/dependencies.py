@@ -14,6 +14,8 @@ from app.config import get_settings
 from app.embedding_pipeline.base import Chunker
 from app.embedding_pipeline.chunker import JSONStructuralChunker
 from app.embedding_pipeline.embedder import OpenAIEmbedder
+from app.embedding_pipeline.ingest_service import RagIngestService
+from app.embedding_pipeline.store.repository import ChunkStore
 from app.embedding_pipeline.strategies import (
     ContextualRetrievalChunker,
     FixedSizeChunker,
@@ -127,6 +129,34 @@ def get_embedder() -> OpenAIEmbedder | None:
         log.warning("embedder_disabled", reason="no_openai_key")
         return None
     return OpenAIEmbedder(client=client, model=settings.EMBEDDING_MODEL)
+
+
+# --- Session 8: pgvector persistence ----------------------------------------
+
+
+@lru_cache
+def get_chunk_store() -> ChunkStore:
+    """Stateless async data-access layer over documents/chunks."""
+    return ChunkStore()
+
+
+@lru_cache
+def get_rag_ingest_service() -> RagIngestService | None:
+    """Chunk → embed → persist orchestration. ``None`` without an OpenAI key
+    (mirrors ``get_embedder``); the router maps that to a 500."""
+    embedder = get_embedder()
+    if embedder is None:
+        return None
+    # Imported lazily: building the async engine needs asyncpg, which tests
+    # that override this dependency never have to load.
+    from app.persistence.database import get_async_session_factory
+
+    return RagIngestService(
+        chunker=get_chunker(),
+        embedder=embedder,
+        session_factory=get_async_session_factory(),
+        store=get_chunk_store(),
+    )
 
 
 @lru_cache

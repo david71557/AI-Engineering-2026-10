@@ -1,8 +1,9 @@
 """Session 7 — embedding pipeline.
 
 Turns historical budget JSON into embedding vectors and compares chunking
-strategies. Vectors are produced in memory and returned over HTTP; persistence
-to a vector DB is Session 8 territory.
+strategies. Since Session 8, ``POST /embeddings/ingest`` persists one document
+and its embedded chunks in pgvector (single transaction) and returns only ids
+and ingest metrics.
 
 Modules:
 
@@ -17,6 +18,9 @@ Modules:
   with retry on rate limits, optional Matryoshka ``dimensions``, cost estimate.
 * ``similarity`` — cosine similarity and percentiles, stdlib only.
 * ``comparison`` — ``ChunkingComparator``: corpus stats + top-k per query.
+* ``ingest_service`` — ``RagIngestService``: duplicate check → document row →
+  chunk → batch embed → ``add_all`` chunks → commit, in one async session.
+* ``store``      — ORM models (``documents``/``chunks``) and ``ChunkStore``.
 * ``router``     — ``POST /embeddings/ingest`` and ``POST /embeddings/compare``.
 
 Deliberately no numpy / scikit-learn: cosine is computed by hand with the

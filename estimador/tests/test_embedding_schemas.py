@@ -14,7 +14,6 @@ from app.embedding_pipeline.schemas import (
     EmbeddedChunk,
     IngestRequest,
     IngestResponse,
-    IngestStats,
 )
 
 SAMPLE = Path(__file__).resolve().parent.parent / "data" / "budgets_sample.json"
@@ -45,9 +44,9 @@ def _chunk(**overrides) -> dict:
 
 
 def test_whole_sample_validates(sample):
-    request = IngestRequest.model_validate({"budgets": sample})
-    assert len(request.budgets) == 17
-    assert sum(len(b.components) for b in request.budgets) == 60
+    budgets = [Budget.model_validate(b) for b in sample]
+    assert len(budgets) == 17
+    assert sum(len(b.components) for b in budgets) == 60
 
 
 def test_budget_id_year_mismatch_is_allowed(sample):
@@ -124,14 +123,33 @@ def test_self_dependency_rejected(budget):
         Budget.model_validate(budget)
 
 
-def test_duplicate_budgets_in_request_rejected(sample):
-    with pytest.raises(ValidationError, match="duplicate budget_id"):
-        IngestRequest.model_validate({"budgets": [sample[0], sample[0]]})
+def _ingest_request(budget: dict, **overrides) -> dict:
+    base = {
+        "source_path": "data/budgets/budget_2024_q1_fintech.json",
+        "document_type": "historical_budget",
+        "content": budget,
+    }
+    base.update(overrides)
+    return base
 
 
-def test_empty_request_rejected():
+def test_ingest_request_valid(budget):
+    request = IngestRequest.model_validate(_ingest_request(budget))
+    assert request.content.budget_id == budget["budget_id"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"source_path": ""}, {"document_type": ""}, {"document_type": "x" * 51}, {"extra": 1}],
+)
+def test_ingest_request_invalid_rejected(budget, overrides):
     with pytest.raises(ValidationError):
-        IngestRequest.model_validate({"budgets": []})
+        IngestRequest.model_validate(_ingest_request(budget, **overrides))
+
+
+def test_ingest_request_old_contract_rejected(sample):
+    with pytest.raises(ValidationError):
+        IngestRequest.model_validate({"budgets": sample[:1]})
 
 
 # --- Chunks and embeddings -------------------------------------------------------
@@ -164,19 +182,20 @@ def test_embedding_must_be_non_empty_and_finite(embedding):
         EmbeddedChunk.model_validate(_chunk(embedding=embedding))
 
 
-def test_response_stats_must_match_chunks():
-    chunk = EmbeddedChunk.model_validate(_chunk(embedding=[0.1]))
-    ok = IngestStats(total_budgets=1, total_chunks=1, total_tokens=5, estimated_cost_usd=0.0)
-    assert IngestResponse(chunks=[chunk], stats=ok).stats.total_chunks == 1
-    bad = ok.model_copy(update={"total_tokens": 6})
-    with pytest.raises(ValidationError, match="total_tokens"):
-        IngestResponse(chunks=[chunk], stats=bad)
-
-
-def test_response_serializes_stats_as_dict():
-    chunk = EmbeddedChunk.model_validate(_chunk(embedding=[0.1]))
-    stats = IngestStats(total_budgets=1, total_chunks=1, total_tokens=5, estimated_cost_usd=1e-7)
-    payload = IngestResponse(chunks=[chunk], stats=stats).model_dump(mode="json")
-    assert set(payload["stats"]) == {
-        "total_budgets", "total_chunks", "total_tokens", "estimated_cost_usd"
+def test_response_carries_ids_and_metrics_only():
+    payload = IngestResponse(
+        document_id=42, chunks_created=17, embedding_dimension=1536, ingestion_time_ms=1240
+    ).model_dump(mode="json")
+    assert payload == {
+        "document_id": 42,
+        "chunks_created": 17,
+        "embedding_dimension": 1536,
+        "ingestion_time_ms": 1240,
     }
+
+
+def test_response_rejects_negative_metrics():
+    with pytest.raises(ValidationError):
+        IngestResponse(
+            document_id=1, chunks_created=-1, embedding_dimension=1536, ingestion_time_ms=0
+        )

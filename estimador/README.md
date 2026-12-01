@@ -339,7 +339,7 @@ Con el corpus semilla: 6 ficheros → 1 duplicado colapsado (BUDGET-2024-0005, g
 | `PSEUDONYM_HASH_SALT` | `change-me-in-prod` |
 ## Sesión 7 — Pipeline de embeddings
 
-Primer paso hacia la búsqueda semántica: convertir presupuestos históricos (JSON) en vectores. El módulo nuevo vive en `app/embedding_pipeline/` y expone un único endpoint. **No se persiste nada todavía**: los vectores se generan en memoria y se devuelven por HTTP; la persistencia en pgvector entra en la Sesión 08.
+Primer paso hacia la búsqueda semántica: convertir presupuestos históricos (JSON) en vectores. El módulo nuevo vive en `app/embedding_pipeline/` y expone un único endpoint. **En la Sesión 7 no se persistía nada**: los vectores se generaban en memoria y se devolvían por HTTP. Desde la Sesión 8 `POST /embeddings/ingest` persiste en pgvector y cambia de contrato (ver [Sesión 8](#sesión-8--almacén-vectorial-con-pgvector)); lo que sigue describe el contrato original de la Sesión 7.
 
 Piezas:
 
@@ -483,7 +483,7 @@ Diferencias con estimator7:
 
 ## Sesión 8 — Almacén vectorial con pgvector
 
-Los chunks y sus embeddings se persisten en el mismo Postgres de la Sesión 6 (`estimator-postgres`, imagen `pgvector/pgvector:pg16`, puerto 5433 en el host). Dependencias nuevas: `asyncpg` (driver async) y `pgvector` (tipo `vector` y operadores de distancia en SQLAlchemy). `sqlalchemy` y `alembic` ya estaban.
+Los chunks y sus embeddings se persisten en el mismo Postgres de la Sesión 6 (`estimator-postgres`, imagen `pgvector/pgvector:pg16`, puerto 5433 en el host). Dependencias nuevas: `asyncpg` (driver async), `pgvector` (tipo `vector` y operadores de distancia en SQLAlchemy) y el extra `sqlalchemy[asyncio]` (trae `greenlet`, que `sqlalchemy.ext.asyncio` necesita y SQLAlchemy ya no instala por defecto). `alembic` ya estaba.
 
 ### Esquema (migración `0002_session8_pgvector`)
 
@@ -511,7 +511,43 @@ docker compose run --rm estimator alembic upgrade head
 - **Sin índice vectorial, a propósito.** El escaneo secuencial es la línea base contra la que el directo medirá el efecto de HNSW. Los índices no vectoriales (FK, `chunk_type`, GIN) sí se crean porque son higiene relacional normal.
 - **`ix_documents_source_path` no es único**, tal como pide el enunciado.
 - **El `downgrade` no elimina la extensión `vector`**: es una operación de todo el clúster que podría romper otros objetos, y volver a crearla es gratis (`IF NOT EXISTS`).
-- **Alembic sigue siendo síncrono (psycopg).** `env.py` registra el tipo `vector` (`ischema_names["vector"] = Vector`) para que `alembic check` reconozca esas columnas. El almacén async calculará su URL `asyncpg` a partir del mismo `DATABASE_URL`.
+- **Alembic sigue siendo síncrono (psycopg).** `env.py` registra el tipo `vector` (`ischema_names["vector"] = Vector`) para que `alembic check` reconozca esas columnas. El almacén async calcula su URL `asyncpg` a partir del mismo `DATABASE_URL` (`+psycopg` → `+asyncpg`, en `app/persistence/database.py`).
+
+### `POST /embeddings/ingest` persistente
+
+El endpoint ya no devuelve chunks ni vectores: persiste un documento y sus chunks y devuelve solo identificadores y métricas. Una petición = un documento.
+
+```
+POST /embeddings/ingest
+  Input:  {"source_path": "data/budgets/budget_2024_q1_fintech.json",
+           "document_type": "historical_budget",
+           "content": { <Budget> }}
+  200 OK:       {"document_id": 42, "chunks_created": 17,
+                 "embedding_dimension": 1536, "ingestion_time_ms": 1240}
+  409 Conflict: {"detail": "Document already ingested", "document_id": 42}
+  422 validación Pydantic · 500 fallo del embedder o de la BD (mensaje genérico, detalle en logs)
+```
+
+Piezas: `app/embedding_pipeline/ingest_service.py` (`RagIngestService`, orquesta), `app/embedding_pipeline/store/repository.py` (`ChunkStore`, acceso a datos sin commits propios) y el router, que solo traduce excepciones a códigos HTTP.
+
+Todo ocurre dentro de **una sola sesión async** de SQLAlchemy (`async with session.begin()`):
+
+1. Comprueba que no existe un documento con ese `source_path` (si existe → 409).
+2. Crea la fila en `documents` (`flush` para obtener el id, sin commit).
+3. Ejecuta el chunker estructural sobre el JSON.
+4. Llama al embedder **por lotes**: un único `embeddings.create` con el array de inputs (hasta 100 por lote), no uno por chunk. El cliente de OpenAI es síncrono, así que se ejecuta en `asyncio.to_thread` para no bloquear el event loop.
+5. Crea todas las filas de `chunks` con `add_all` (el `chunk_id` trazable `BUD-…::COMP-…` va dentro de `metadata`).
+6. Commit.
+
+Si el embedder falla en el paso 4, la transacción hace rollback y la fila de `documents` del paso 2 desaparece: no quedan documentos huérfanos sin chunks. La comprobación de duplicados es a nivel de aplicación (no hay `UNIQUE` en `source_path`), así que dos ingestas idénticas simultáneas podrían colarse; es aceptable a esta escala.
+
+```bash
+# Ingestar el primer presupuesto del sample (bash + jq)
+jq '{source_path: "data/budgets_sample.json::BUD-2024-001",
+     document_type: "historical_budget", content: .[0]}' data/budgets_sample.json \
+  | curl -s -X POST http://localhost:8000/embeddings/ingest \
+      -H 'Content-Type: application/json' -d @-
+```
 
 ## Configuración de modelos en runtime
 
