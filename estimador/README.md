@@ -502,13 +502,26 @@ chunks    (id, document_id → documents.id ON DELETE CASCADE, chunk_type, conte
 docker compose run --rm estimator alembic upgrade head
 ```
 
-### Decisiones de diseño
+### Por qué este diseño
 
-- **Dos tablas en vez de una.** Un presupuesto produce N chunks. Con una sola tabla, la metadata del documento se duplicaría en cada fila y se perdería la integridad referencial: nada impediría que dos chunks del mismo presupuesto discreparan en su origen o fecha. Con `documents` → `chunks` y `ON DELETE CASCADE`, borrar un presupuesto borra automáticamente todos sus chunks (comprobado en la base de datos).
-- **`metadata` JSONB en ambas tablas.** Lo estable va en columnas tipadas (tipo de documento, tipo de chunk, fechas). Lo variable, o lo que el chunker puede enriquecer (sector, tecnologías, horas, tags, alcance), va en JSONB. El índice GIN permite filtrar por claves arbitrarias (`metadata @> '{"client_sector": "finance"}'`) sin una migración por cada clave nueva.
+**(a) Dos tablas y no una.** Un presupuesto genera N chunks: es una relación 1:N real. Con una sola tabla, el origen, el tipo y la fecha de ingesta del documento se repetirían en cada chunk, y nada impediría que dos chunks del mismo presupuesto discreparan en ellos. Con `documents` → `chunks`:
+- El documento existe una sola vez. La comprobación de duplicado (`source_path` → 409) es una consulta sobre una fila, no sobre N.
+- `ON DELETE CASCADE` garantiza que borrar un presupuesto borra todos sus chunks; no quedan vectores huérfanos que sigan apareciendo en las búsquedas.
+- La ingesta crea las dos cosas en una transacción: o se guardan el documento y todos sus chunks, o nada.
+
+**(b) `metadata` como JSONB y no como columnas.** Lo que se consulta siempre y es igual para todos va en columnas tipadas (`document_type`, `chunk_type`, `source_path`, fechas). El resto cambia según el chunker y la fuente (sector, tecnología, horas, complejidad, `component_id`; otras estrategias añaden partes, proposiciones o contexto). Con columnas, cada clave nueva costaría una migración y la tabla se llenaría de columnas casi siempre vacías. Con JSONB y su índice GIN se filtra por cualquier clave (`metadata @> '{"client_sector": "finance"}'`) sin tocar el esquema. Lo que se pierde es la validación de tipos en la base de datos; se recupera en la aplicación, porque Pydantic solo admite valores escalares en la metadata de un `Chunk`.
+
+**(c) `cosine_distance` (`<=>`) y no L2 ni producto interno.** Los embeddings de OpenAI vienen normalizados a longitud 1. Con vectores normalizados las tres métricas ordenan igual: el producto interno es exactamente el coseno, y L2² = 2 − 2·cos. Así que no se elige por calidad del ranking, sino por tres motivos:
+- Coseno no depende de esa normalización: si mañana cambiamos a un modelo que no normaliza, sigue midiendo solo la dirección. L2 y producto interno empezarían a premiar la longitud del vector.
+- Es la convención de la literatura RAG, y la distancia en [0, 2] se lee bien. El `<#>` de pgvector devuelve el producto interno negativo, lo que confunde al leerlo.
+- El índice HNSW del directo se creará con `vector_cosine_ops`. El operador de la query y la operator class del índice tienen que coincidir; si no, Postgres ignora el índice sin avisar y hace un sequential scan.
+
+**(d) Sin índice vectorial, a propósito.** Con 17 documentos y 60 chunks, el sequential scan es exacto (recall del 100 %) y tarda milisegundos; casi toda la latencia de `/search` (≈200–500 ms) es la llamada a OpenAI para embeber la query. HNSW e IVFFlat son índices *aproximados*: cambian exactitud por velocidad, ocupan memoria, tardan en construirse y sus parámetros (`m`, `ef_construction`, `ef_search`, `lists`) solo se ajustan bien con datos reales. Ponerlo ahora sería optimizar sin haber medido. Este escaneo es la línea base contra la que el directo medirá el índice con `EXPLAIN ANALYZE` (hoy da `Seq Scan on chunks`). Los índices no vectoriales (FK, `chunk_type`, GIN) sí se crean, porque son higiene relacional normal.
+
+### Otras decisiones
+
 - **`vector(1536)` fijo.** Es la dimensionalidad de `text-embedding-3-small`. Está en el esquema y no en la configuración porque cambiarla obliga a re-embeber todo el corpus. Por eso `EMBEDDING_MODEL` tampoco se puede cambiar en runtime.
 - **`embedding` nullable.** Permite insertar el chunk en una transacción y rellenar el vector después si el cálculo falla (ingesta asíncrona en sesiones posteriores). En esta sesión chunk y embedding se ingestan juntos, de forma atómica.
-- **Sin índice vectorial, a propósito.** El escaneo secuencial es la línea base contra la que el directo medirá el efecto de HNSW. Los índices no vectoriales (FK, `chunk_type`, GIN) sí se crean porque son higiene relacional normal.
 - **`ix_documents_source_path` no es único**, tal como pide el enunciado.
 - **El `downgrade` no elimina la extensión `vector`**: es una operación de todo el clúster que podría romper otros objetos, y volver a crearla es gratis (`IF NOT EXISTS`).
 - **Alembic sigue siendo síncrono (psycopg).** `env.py` registra el tipo `vector` (`ischema_names["vector"] = Vector`) para que `alembic check` reconozca esas columnas. El almacén async calcula su URL `asyncpg` a partir del mismo `DATABASE_URL` (`+psycopg` → `+asyncpg`, en `app/persistence/database.py`).
@@ -574,14 +587,49 @@ stmt = (
 )
 ```
 
-- **Por qué coseno (`<=>`).** Los embeddings de OpenAI están normalizados, así que coseno y producto interno ordenan igual. Usamos coseno porque es la convención de la literatura RAG y porque el índice HNSW que se añadirá en el directo usará `vector_cosine_ops`. Si el operador de la query y la operator class del índice no coinciden, Postgres ignora el índice sin avisar y hace un sequential scan.
-- **Rendimiento.** Todavía no hay índice vectorial: es un sequential scan completo. Con el corpus de ejemplo (decenas de documentos, cientos de chunks) responde en unos cientos de ms. Esa latencia sin índice es la línea base del directo.
+Por qué coseno y por qué todavía sin índice: ver [Por qué este diseño](#por-qué-este-diseño), puntos (c) y (d).
 
 ```bash
 curl -s -X POST http://localhost:8000/search \
   -H 'Content-Type: application/json' \
   -d '{"query": "REST API with OAuth authentication for fintech sector", "k": 5}'
 ```
+
+### Script `query_examples.py`
+
+Toma el relevo de `compare.py` (Sesión 7), que medía la similitud entre dos textos sueltos. Este script recorre el camino real de recuperación por HTTP: primero ingesta `data/budgets_sample.json` (un documento por presupuesto; los que ya existen responden 409 y se saltan, así que se puede relanzar sin duplicar nada) y luego lanza cinco queries contra `POST /search`. `compare.py` se conserva porque lo usa `SANITY_CHECK.md`.
+
+| # | Ángulo | Query |
+|---|---|---|
+| 1 | Componente directo conocido (sanity check) | REST API development with JWT authentication for financial sector |
+| 2 | Reformulación semántica | secure backend service with token-based access control for banking applications |
+| 3 | Dominio distinto | mobile application for restaurant reservations |
+| 4 | Consulta ambigua | integration with external system |
+| 5 | Consulta muy específica | migration from monolith to microservices architecture using Kubernetes |
+
+Para cada query imprime el top-5 con `chunk_id`, `distance` (4 decimales), `chunk_type` y los primeros 120 caracteres de `content`. Como esos 120 caracteres son siempre la cabecera de contexto del presupuesto (igual para todos sus chunks), se añade una columna con el id trazable `BUD-…::COMP-…` para saber qué componente es.
+
+```bash
+docker compose run --rm estimator python scripts/query_examples.py   # dentro de la red de compose
+uv run python scripts/query_examples.py                              # desde el host (API en :8000)
+uv run python scripts/query_examples.py --skip-ingest                # solo las búsquedas
+```
+
+El enunciado usa `docker compose run --rm ai_service python query_examples.py` como comando genérico. En este proyecto el servicio se llama `estimator` y los scripts viven en `scripts/`, así que el equivalente es la primera línea del bloque anterior (igual que en estimator8).
+
+La URL se toma de `ESTIMATOR_BASE_URL`; si no está definida, el script prueba `http://localhost:8000` y `http://estimator:8000` con `GET /health`.
+
+La salida real del script, ejecutado dentro del contenedor contra el corpus de ejemplo, está en [`output_examples.txt`](output_examples.txt).
+
+Resultados con el corpus de ejemplo (17 presupuestos, 60 chunks):
+
+| # | Top-1 | Distancia top-1 | Lectura |
+|---|---|---|---|
+| 1 | `BUD-2024-001::AUTH-001` | 0.4109 | Match esperado; el resto del top-5 es del mismo proyecto fintech. |
+| 2 | `BUD-2024-001::AUTH-001` | 0.4074 | Mismo top-5 y distancias casi iguales sin compartir vocabulario: los embeddings capturan el significado. |
+| 3 | `BUD-2024-007::SLOT-001` | 0.5691 | Sin match real: reservas de franjas de entrega y citas médicas, "parecidos" a reservar mesa. La distancia sube, pero no muchísimo: no hay un umbral claro que separe "irrelevante". |
+| 4 | `BUD-2024-013::SCADA-003` | 0.5979 | Cinco proyectos de cuatro sectores con distancias casi empatadas (0.598–0.615): no hay un match dominante. |
+| 5 | `BUD-2024-016::MONO-002` | 0.5617 | Encuentra el único proyecto de descomposición de un monolito; después la distancia salta (0.62 → 0.67) a resultados no relacionados. |
 
 ## Configuración de modelos en runtime
 
