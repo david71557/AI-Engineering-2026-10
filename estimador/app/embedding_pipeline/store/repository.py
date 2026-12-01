@@ -8,7 +8,7 @@ and leaves no orphan ``documents`` row.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.embedding_pipeline.schemas import EmbeddedChunk
@@ -66,3 +66,29 @@ class ChunkStore:
                 for chunk in embedded_chunks
             ]
         )
+
+    async def search(
+        self, session: AsyncSession, *, query_vector: list[float], k: int
+    ) -> list[Row]:
+        """k nearest chunks by cosine distance (``<=>``). No index yet →
+        sequential scan, the baseline the live session measures HNSW against.
+
+        Why cosine: OpenAI embeddings are normalized, so cosine and inner
+        product rank identically; cosine matches the RAG literature AND the
+        ``vector_cosine_ops`` operator class of the future HNSW index. An
+        operator/opclass mismatch makes Postgres silently ignore the index.
+        """
+        distance = ChunkRow.embedding.cosine_distance(query_vector)
+        stmt = (
+            select(
+                ChunkRow.id,
+                ChunkRow.document_id,
+                ChunkRow.chunk_type,
+                ChunkRow.content,
+                ChunkRow.metadata_,
+                distance.label("distance"),
+            )
+            .order_by(distance)
+            .limit(k)
+        )
+        return list((await session.execute(stmt)).all())

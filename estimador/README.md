@@ -549,6 +549,40 @@ jq '{source_path: "data/budgets_sample.json::BUD-2024-001",
       -H 'Content-Type: application/json' -d @-
 ```
 
+### `POST /search` — búsqueda semántica
+
+```
+POST /search
+  Input:  {"query": "REST API with OAuth authentication for fintech sector", "k": 5}
+  200 OK: {"query": "...", "k": 5, "search_time_ms": 87,
+           "results": [{"chunk_id": 156, "document_id": 12, "chunk_type": "budget_component",
+                        "content": "...", "distance": 0.231, "metadata": {...}}]}
+  422 query vacía o k fuera de [1, 50] (antes de gastar embeddings) · 500 fallo del embedder o de la BD
+```
+
+Piezas: `app/embedding_pipeline/retriever.py` (`SemanticRetriever`), `ChunkStore.search` y `app/embedding_pipeline/search_router.py`. Un corpus vacío devuelve 200 con `results: []`, no un error. `chunk_id` es la clave primaria de la fila en `chunks`; el id trazable `BUD-…::COMP-…` va en `metadata.chunk_id`.
+
+La query se embebe con **el mismo modelo que en la ingesta** (`text-embedding-3-small`, reutilizando `get_embedder`): mezclar modelos haría que las distancias no significasen nada. Después se ordena en SQL por distancia coseno:
+
+```python
+distance = ChunkRow.embedding.cosine_distance(query_vector)   # operador <=>
+stmt = (
+    select(ChunkRow.id, ChunkRow.document_id, ChunkRow.chunk_type,
+           ChunkRow.content, ChunkRow.metadata_, distance.label("distance"))
+    .order_by(distance)
+    .limit(k)
+)
+```
+
+- **Por qué coseno (`<=>`).** Los embeddings de OpenAI están normalizados, así que coseno y producto interno ordenan igual. Usamos coseno porque es la convención de la literatura RAG y porque el índice HNSW que se añadirá en el directo usará `vector_cosine_ops`. Si el operador de la query y la operator class del índice no coinciden, Postgres ignora el índice sin avisar y hace un sequential scan.
+- **Rendimiento.** Todavía no hay índice vectorial: es un sequential scan completo. Con el corpus de ejemplo (decenas de documentos, cientos de chunks) responde en unos cientos de ms. Esa latencia sin índice es la línea base del directo.
+
+```bash
+curl -s -X POST http://localhost:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "REST API with OAuth authentication for fintech sector", "k": 5}'
+```
+
 ## Configuración de modelos en runtime
 
 Los modelos (`PRIMARY_MODEL`, `FALLBACK_MODEL`, `CRITIC_MODEL`, `METADATA_EXTRACTOR_MODEL`, `COMPRESSION_MODEL`, `PROPOSITIONAL_CHUNKER_MODEL`, `CONTEXTUAL_CHUNKER_MODEL`) se pueden **cambiar en caliente** sin tocar `.env` ni recrear contenedores.

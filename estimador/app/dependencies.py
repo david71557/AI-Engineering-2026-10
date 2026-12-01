@@ -15,6 +15,7 @@ from app.embedding_pipeline.base import Chunker
 from app.embedding_pipeline.chunker import JSONStructuralChunker
 from app.embedding_pipeline.embedder import OpenAIEmbedder
 from app.embedding_pipeline.ingest_service import RagIngestService
+from app.embedding_pipeline.retriever import SemanticRetriever
 from app.embedding_pipeline.store.repository import ChunkStore
 from app.embedding_pipeline.strategies import (
     ContextualRetrievalChunker,
@@ -153,6 +154,22 @@ def get_rag_ingest_service() -> RagIngestService | None:
 
     return RagIngestService(
         chunker=get_chunker(),
+        embedder=embedder,
+        session_factory=get_async_session_factory(),
+        store=get_chunk_store(),
+    )
+
+
+@lru_cache
+def get_semantic_retriever() -> SemanticRetriever | None:
+    """Query-side counterpart of the ingest service. Same ``None`` contract.
+    Reuses ``get_embedder`` so queries and chunks share the embedding model."""
+    embedder = get_embedder()
+    if embedder is None:
+        return None
+    from app.persistence.database import get_async_session_factory
+
+    return SemanticRetriever(
         embedder=embedder,
         session_factory=get_async_session_factory(),
         store=get_chunk_store(),

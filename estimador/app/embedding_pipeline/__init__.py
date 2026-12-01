@@ -21,7 +21,10 @@ Modules:
 * ``ingest_service`` — ``RagIngestService``: duplicate check → document row →
   chunk → batch embed → ``add_all`` chunks → commit, in one async session.
 * ``store``      — ORM models (``documents``/``chunks``) and ``ChunkStore``.
+* ``retriever``  — ``SemanticRetriever``: embeds the query (same model as
+  ingest) and ranks chunks by cosine distance in SQL.
 * ``router``     — ``POST /embeddings/ingest`` and ``POST /embeddings/compare``.
+* ``search_router`` — ``POST /search``.
 
 Deliberately no numpy / scikit-learn: cosine is computed by hand with the
 standard library (see ``similarity.py`` and ``scripts/compare.py``).
