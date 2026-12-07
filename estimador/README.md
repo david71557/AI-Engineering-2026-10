@@ -631,6 +631,73 @@ Resultados con el corpus de ejemplo (17 presupuestos, 60 chunks):
 | 4 | `BUD-2024-013::SCADA-003` | 0.5979 | Cinco proyectos de cuatro sectores con distancias casi empatadas (0.598–0.615): no hay un match dominante. |
 | 5 | `BUD-2024-016::MONO-002` | 0.5617 | Encuentra el único proyecto de descomposición de un monolito; después la distancia salta (0.62 → 0.67) a resultados no relacionados. |
 
+## Sesión 8 en directo — Indexación vectorial y tuning
+
+Material del directo, portado de estimator8: cómo se **indexa** (HNSW), se **optimiza** (halfvec, `ef_search`) y se **opera** (monitorización y mantenimiento) el almacén vectorial del ejercicio. Nada de esto cambia el código de la aplicación ni la migración: los índices se crean a mano con los snippets SQL y se revierten al terminar. Así el estado "sin índice vectorial" del ejercicio ([Por qué este diseño](#por-qué-este-diseño), punto (d)) sigue siendo el punto de partida.
+
+En estimator8 no hay filtros por metadata en SQL ni búsqueda híbrida (full-text + vector); por eso tampoco están aquí.
+
+### Scripts Python (`scripts/*_s08.py`)
+
+Se ejecutan con `docker compose run --rm estimator python scripts/<script>`. Reutilizan la configuración, la sesión async y el embedder del proyecto; `s08_common.py` es el módulo compartido (no es un script) y toma las 5 queries de `query_examples.py`, así que el benchmark y el script del ejercicio no pueden desincronizarse.
+
+| Script | Qué hace |
+|---|---|
+| `measure_baseline_s08.py` | Latencia SQL de las 5 queries (1 calentamiento + 2 mediciones). Embebe las queries una sola vez, fuera del cronómetro. Ejecutar antes y después de crear el índice. |
+| `sweep_ef_search_s08.py` | Prueba `hnsw.ef_search` en [10..200] con `SET LOCAL`, mide latencia y recall contra un seq scan forzado (la verdad exacta) y marca con ★ el valor recomendado. |
+| `compare_indexes_s08.py` | Las 5 queries contra el índice `vector` y el `halfvec` (cada uno forzado por su expresión, sin borrar nada): top-5, coincidencias y latencias. |
+| `report_index_sizes_s08.py` | Índices de `chunks`: tipo (btree/gin/hnsw), tamaño, `idx_scan` y último uso. |
+| `insert_synthetic_chunks_s08.py` | Inserta chunks sintéticos con embeddings **reales** (`count`, por defecto 100). Limpieza: `DELETE FROM documents WHERE document_type = 'synthetic_test';` |
+
+Única adaptación respecto a estimator8: en `estimador` el esquema `Chunk` es estricto (`chunk_id` debe ser `BUD-AAAA-NNN::…`), así que el script sintético usa el nuevo `OpenAIEmbedder.embed_texts()` en vez de construir objetos `Chunk`.
+
+### Snippets SQL (`scripts/sql_s08/`)
+
+psql vive en el contenedor de Postgres, que no monta `scripts/`: redirigir el archivo o pegar bloques.
+
+```bash
+docker compose exec -T estimator-postgres psql -U estimator -d estimator < scripts/sql_s08/01_create_hnsw.sql
+docker compose exec estimator-postgres psql -U estimator -d estimator     # interactivo
+```
+
+| Orden | Snippet | Qué hace |
+|---|---|---|
+| 1 | `01_create_hnsw.sql` | Índice HNSW `vector_cosine_ops` (`m=16`, `ef_construction=128`) |
+| 2 | `02_test_antipatron.sql` | `<=>` frente a `<->` con `EXPLAIN ANALYZE`: con el operador equivocado Postgres ignora el índice sin avisar |
+| 3 | `03_create_halfvec.sql` | Índice HNSW sobre `(embedding::halfvec(1536))` |
+| 4 | `04_monitoring_queries.sql` | `pg_stat_user_indexes`, filas vivas/muertas y operator class de cada índice |
+| 5 | `05_maintenance_cycle.sql` | `ANALYZE` → `VACUUM ANALYZE` → `REINDEX CONCURRENTLY` |
+| 99 | `99_revert_live_session.sql` | Borra índices vectoriales, sintéticos extra y el `ef_search` global (`-v keep_synthetic=N`) |
+
+Query de monitorización canónica:
+
+```sql
+SELECT indexrelname, idx_scan, last_idx_scan,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE relname = 'chunks'
+ORDER BY idx_scan DESC;
+```
+
+Un índice vectorial con `idx_scan = 0` después de servir búsquedas casi siempre significa que el operador de la query no coincide con su operator class. Ojo: el contador se actualiza con un pequeño retraso, así que dentro del mismo script psql puede seguir en 0 justo después de usarse.
+
+### Tuning de Postgres
+
+Va en `docker-compose.yml` (servicio `estimator-postgres`): `shm_size: 1gb` (las construcciones de índices en paralelo usan memoria compartida), `shared_buffers=512MB`, `effective_cache_size=1536MB`, `work_mem=64MB`, `maintenance_work_mem=512MB` (cabe un HNSW entero sin escribir a disco) y `max_parallel_maintenance_workers=2`. Son valores conservadores de desarrollo; en producción escalan con la RAM. `hnsw.ef_search` no se fija globalmente: se ajusta por transacción con `SET LOCAL` (lo hace el script de barrido).
+
+### Resultados observados en este repo
+
+Con los 60 chunks reales, el planner elige el seq scan incluso con el HNSW creado: con tan pocas filas es más barato, y la línea base ya es de ~3 ms. Para que el índice se use hay que engordar el corpus. Con 3.000 chunks sintéticos (≈ $0.002 de embeddings; estimator8 usa 30.000 antes del directo):
+
+| Prueba | Resultado |
+|---|---|
+| Antipatrón (`02`) | `<=>` → `Index Scan using chunks_embedding_idx`, 1,8 ms · `<->` → `Seq Scan`, 20,5 ms, sin ningún aviso |
+| Barrido `ef_search` | recall 0,92 con 10–40 (40 es el default de pgvector), 0,96 con 80–120, 1,0 con 200 (13 ms, frente a ~20 ms del seq scan exacto) |
+| halfvec (`03` + `compare`) | índice de 12 MB frente a 24 MB; top-5 idéntico en 4 de 5 queries (24/25 resultados) |
+| Mantenimiento (`05`) | `ANALYZE`, `VACUUM` y `REINDEX CONCURRENTLY` sin errores; `idx_scan` se conserva tras el reindex |
+
+Después se ejecutó `99_revert_live_session.sql` y se borraron los sintéticos: la base de datos volvió a 17 documentos y 60 chunks, sin índice vectorial.
+
 ## Configuración de modelos en runtime
 
 Los modelos (`PRIMARY_MODEL`, `FALLBACK_MODEL`, `CRITIC_MODEL`, `METADATA_EXTRACTOR_MODEL`, `COMPRESSION_MODEL`, `PROPOSITIONAL_CHUNKER_MODEL`, `CONTEXTUAL_CHUNKER_MODEL`) se pueden **cambiar en caliente** sin tocar `.env` ni recrear contenedores.

@@ -54,6 +54,26 @@ class OpenAIEmbedder:
         response = self._create([text])
         return response[0]
 
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Embed raw texts in order, batching API calls.
+
+        For callers whose rows are not budget chunks (e.g. the Session 8
+        synthetic-corpus script), so they do not have to fit the strict
+        ``Chunk`` schema just to get vectors.
+        """
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), BATCH_SIZE):
+            batch = texts[start : start + BATCH_SIZE]
+            t0 = time.perf_counter()
+            vectors.extend(self._create(batch))
+            log.info(
+                "embedding_batch_done",
+                chunks=len(batch),
+                latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                model=self._model,
+            )
+        return vectors
+
     def embed_many(self, chunks: list[Chunk]) -> list[EmbeddedChunk]:
         """Embed every chunk in order, batching API calls."""
         embedded: list[EmbeddedChunk] = []

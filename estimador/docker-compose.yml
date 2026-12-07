@@ -87,6 +87,21 @@ services:
       POSTGRES_USER: estimator
       POSTGRES_PASSWORD: estimator
       POSTGRES_DB: estimator
+    # Session 8 live: tuning for HNSW index builds (as in estimator8). Parallel
+    # builds use shared memory, hence shm_size. Conservative values that work
+    # on any reasonable dev machine; in production they scale with the host's
+    # RAM (rule of thumb: shared_buffers ~25% of RAM, effective_cache_size
+    # ~75%, maintenance_work_mem as much as one index build needs without
+    # starving the rest). hnsw.ef_search is NOT set here: it is tuned per
+    # session with SET LOCAL (scripts/sweep_ef_search_s08.py).
+    shm_size: 1gb
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c effective_cache_size=1536MB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_maintenance_workers=2
     ports:
       # 5433 on the host to avoid clashing with a local Postgres on 5432.
       - "5433:5432"
