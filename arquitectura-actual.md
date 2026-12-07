@@ -83,73 +83,172 @@ Cliente: Casa Castaño, tienda gourmet física que quiere "vender por internet",
 club", "un panel" de pedidos y stock, "que la gente pague con tarjeta" y "un correo al comprar".
 Divaga y solo un par de frases dan pistas concretas.
 
-**Preparación (una vez):**
+**Preparación (una vez).** Desde la raíz del repo, en PowerShell (el entorno donde se ejecutó):
 
-```bash
+```powershell
 cd estimador
 docker compose up -d
-docker compose run --rm estimator python scripts/query_examples.py   # ingesta idempotente (409 = ya está)
-```
-
-**Trace (script cliente, no añade comportamiento al servicio):**
-
-```bash
-export OPENAI_API_KEY=sk-...
-uv run examples/trace_s09.py examples/transcripts/02_ambiguous.txt
+# Ingesta idempotente del corpus: 17 presupuestos → 60 chunks (409 = ya ingestado, no duplica)
+docker compose run --rm estimator python scripts/query_examples.py
+cd ..
 ```
 
 ### Paso 1 — Embeber la transcripción completa
 
-```text
-transcript      : examples/transcripts/02_ambiguous.txt
-model           : text-embedding-3-small
-dimensionality  : 1536
-L2 norm         : 0.999691
-first component : 0.006233
-last component  : 0.019012
+No hay endpoint que devuelva el vector crudo (embeber ocurre *dentro* de `/search`), así que el
+script cliente `examples/trace_s09.py` llama directamente a OpenAI con el mismo modelo que usa el
+módulo de embeddings del servicio (`app/embedding_pipeline/embedder.py`). No añade comportamiento al
+servicio.
+
+```powershell
+$env:OPENAI_API_KEY = "sk-..."
+uv run examples/trace_s09.py examples/transcripts/02_ambiguous.txt
 ```
 
-> **Comentario.** Un único vector resume toda la reunión: cinco intenciones distintas más ruido
-> conversacional. Representa "de qué se habló", no "qué hay que construir". La norma ≈ 1 confirma que
-> el vector viene normalizado.
+Salida (bloque `STEP 1`):
+
+```text
+STEP 1 — embedding of the full transcript
+transcript      : examples\transcripts\02_ambiguous.txt
+model           : text-embedding-3-small
+dimensionality  : 1536
+L2 norm         : 1.000350
+first component : 0.006248
+last component  : 0.019028
+```
+
+> **Comentario.** Un único vector de 1536 dimensiones resume toda la reunión: vender online,
+> fidelización, panel de control, pago con tarjeta, correo de confirmación y el ruido (la tienda del
+> 92, el primo en Francia). Representa "de qué se habló", no "qué hay que construir". La norma ≈ 1
+> confirma que viene normalizado. Las componentes cambian en la 4.ª cifra decimal entre ejecuciones
+> (una ejecución anterior dio 0.006233 / 0.019012): los embeddings de OpenAI no son deterministas bit
+> a bit, aunque el ranking del paso 2 no cambia.
 
 ### Paso 2 — Búsqueda semántica (`POST /search`, k=5)
 
-```bash
-curl -s -X POST http://localhost:8000/search \
-  -H "Content-Type: application/json" \
-  -d "$(jq -n --rawfile q examples/transcripts/02_ambiguous.txt '{query: $q, k: 5}')"
+`/search` recibe la transcripción (así se implementó en S08: embebe dentro con el mismo modelo y
+ordena por distancia coseno, menor = más parecido). El mismo script imprime el resumen del bloque
+`STEP 2`; para la respuesta cruda, la llamada directa con `curl` + `jq`:
+
+```powershell
+# PowerShell 5.1: sin esto, el pipe hacia curl.exe estropea acentos y ñ
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+jq -n --rawfile q examples/transcripts/02_ambiguous.txt '{query: $q, k: 5}' |
+  curl.exe -s -X POST http://localhost:8000/search -H "Content-Type: application/json" --data-binary "@-"
 ```
+
+Respuesta cruda. Solo se abrevia `query`, que repite la transcripción entera; el servidor la devuelve
+sin el salto de línea final porque `SearchRequest` usa `str_strip_whitespace=True`. `results` va tal
+cual:
 
 ```json
 {
-  "query": "<contenido completo de 02_ambiguous.txt>",
+  "query": "<transcripción completa de 02_ambiguous.txt>",
   "k": 5,
-  "search_time_ms": 559,
+  "search_time_ms": 288,
   "results": [
-    { "chunk_id": 49, "document_id": 38, "chunk_type": "budget_component", "content": "... Component: Product catalog API ...", "distance": 0.6104,
-      "metadata": { "budget_id": "BUD-2024-005", "client_sector": "ecommerce", "main_technology": "node", "estimated_hours": 150 } },
-    { "chunk_id": 50, "document_id": 38, "chunk_type": "budget_component", "content": "... Component: Cart and checkout service ...", "distance": 0.6158,
-      "metadata": { "budget_id": "BUD-2024-005", "client_sector": "ecommerce", "main_technology": "node", "estimated_hours": 140 } },
-    { "chunk_id": 51, "document_id": 38, "chunk_type": "budget_component", "content": "... Component: Personalized recommendations ...", "distance": 0.6395,
-      "metadata": { "budget_id": "BUD-2024-005", "client_sector": "ecommerce", "main_technology": "node", "estimated_hours": 110 } },
-    { "chunk_id": 52, "document_id": 38, "chunk_type": "budget_component", "content": "... Component: Storefront PWA ...", "distance": 0.6405,
-      "metadata": { "budget_id": "BUD-2024-005", "client_sector": "ecommerce", "main_technology": "node", "estimated_hours": 60 } },
-    { "chunk_id": 60, "document_id": 41, "chunk_type": "budget_component", "content": "... Component: Returns portal ...", "distance": 0.6432,
-      "metadata": { "budget_id": "BUD-2024-008", "client_sector": "ecommerce", "main_technology": "dotnet", "estimated_hours": 140 } }
+    {
+      "chunk_id": 49,
+      "document_id": 38,
+      "chunk_type": "budget_component",
+      "content": "[Project: Headless e-commerce storefront with personalized recommendations]\n[Client sector: ecommerce | Year: 2024 | Main tech: node]\n\nComponent: Product catalog API\nDescription: GraphQL catalog API with faceted search, inventory availability and multi-currency pricing backed by Elasticsearch.\nTech stack: node, graphql, elasticsearch\nComplexity: medium\nEstimated hours: 150",
+      "distance": 0.6104985847335825,
+      "metadata": {
+        "year": 2024,
+        "chunk_id": "BUD-2024-005::CATALOG-001",
+        "budget_id": "BUD-2024-005",
+        "complexity": "medium",
+        "component_id": "CATALOG-001",
+        "client_sector": "ecommerce",
+        "estimated_hours": 150,
+        "main_technology": "node"
+      }
+    },
+    {
+      "chunk_id": 50,
+      "document_id": 38,
+      "chunk_type": "budget_component",
+      "content": "[Project: Headless e-commerce storefront with personalized recommendations]\n[Client sector: ecommerce | Year: 2024 | Main tech: node]\n\nComponent: Cart and checkout service\nDescription: Stateless cart service with promotion engine, tax calculation and a checkout orchestration that integrates the payment provider.\nTech stack: node, redis, postgresql\nComplexity: high\nEstimated hours: 140",
+      "distance": 0.6159037042897327,
+      "metadata": {
+        "year": 2024,
+        "chunk_id": "BUD-2024-005::CART-002",
+        "budget_id": "BUD-2024-005",
+        "complexity": "high",
+        "component_id": "CART-002",
+        "client_sector": "ecommerce",
+        "estimated_hours": 140,
+        "main_technology": "node"
+      }
+    },
+    {
+      "chunk_id": 51,
+      "document_id": 38,
+      "chunk_type": "budget_component",
+      "content": "[Project: Headless e-commerce storefront with personalized recommendations]\n[Client sector: ecommerce | Year: 2024 | Main tech: node]\n\nComponent: Personalized recommendations\nDescription: Collaborative-filtering recommendations served from a feature store and exposed as a low-latency API for product and cart pages.\nTech stack: node, redis\nComplexity: medium\nEstimated hours: 110",
+      "distance": 0.6395902175084428,
+      "metadata": {
+        "year": 2024,
+        "chunk_id": "BUD-2024-005::RECO-003",
+        "budget_id": "BUD-2024-005",
+        "complexity": "medium",
+        "component_id": "RECO-003",
+        "client_sector": "ecommerce",
+        "estimated_hours": 110,
+        "main_technology": "node"
+      }
+    },
+    {
+      "chunk_id": 52,
+      "document_id": 38,
+      "chunk_type": "budget_component",
+      "content": "[Project: Headless e-commerce storefront with personalized recommendations]\n[Client sector: ecommerce | Year: 2024 | Main tech: node]\n\nComponent: Storefront PWA\nDescription: Progressive web app storefront consuming the headless APIs with server-side rendering for SEO.\nTech stack: next_js, react\nComplexity: low\nEstimated hours: 60",
+      "distance": 0.6405595579269487,
+      "metadata": {
+        "year": 2024,
+        "chunk_id": "BUD-2024-005::STORE-004",
+        "budget_id": "BUD-2024-005",
+        "complexity": "low",
+        "component_id": "STORE-004",
+        "client_sector": "ecommerce",
+        "estimated_hours": 60,
+        "main_technology": "node"
+      }
+    },
+    {
+      "chunk_id": 60,
+      "document_id": 41,
+      "chunk_type": "budget_component",
+      "content": "[Project: Fashion returns management and resale portal]\n[Client sector: ecommerce | Year: 2023 | Main tech: dotnet]\n\nComponent: Returns portal\nDescription: Self-service returns portal with label generation, reason capture and automatic restock or resale routing.\nTech stack: dotnet, sqlserver\nComplexity: medium\nEstimated hours: 140",
+      "distance": 0.6432885010957684,
+      "metadata": {
+        "year": 2023,
+        "chunk_id": "BUD-2024-008::RET-001",
+        "budget_id": "BUD-2024-008",
+        "complexity": "medium",
+        "component_id": "RET-001",
+        "client_sector": "ecommerce",
+        "estimated_hours": 140,
+        "main_technology": "dotnet"
+      }
+    }
   ]
 }
 ```
+
+> **Comentario.** Los cinco chunks están en una banda estrecha de distancias (0.6105–0.6433) y todos
+> son de `ecommerce`: el sector lo acierta, pero ningún resultado destaca con claridad. Como
+> referencia, una query en inglés técnico de `query_examples.py` obtiene ~0.41 contra su presupuesto.
 
 ### Paso 3 — Lectura de los chunks devueltos
 
 | # | chunk (componente) | budget_id / sector | distancia | ¿Relevante para el cliente? |
 |---|--------------------|--------------------|-----------|------------------------------|
-| 1 | `CATALOG-001` Product catalog API | `BUD-2024-005` / ecommerce | 0.6104 | Parcial — necesita catálogo, pero GraphQL + Elasticsearch es sobredimensionado. |
-| 2 | `CART-002` Cart and checkout service | `BUD-2024-005` / ecommerce | 0.6158 | **Sí, parcial** — es el pago con tarjeta que pide, pero con promociones e impuestos. |
-| 3 | `RECO-003` Personalized recommendations | `BUD-2024-005` / ecommerce | 0.6395 | No — no ha pedido recomendaciones; entra por ser del mismo proyecto. |
-| 4 | `STORE-004` Storefront PWA | `BUD-2024-005` / ecommerce | 0.6405 | Parcial — tienda web sí; PWA con SSR es más de lo que necesita. |
-| 5 | `RET-001` Returns portal | `BUD-2024-008` / ecommerce | 0.6432 | No — no ha mencionado devoluciones. |
+| 1 | `CATALOG-001` Product catalog API (150 h) | `BUD-2024-005` Headless e-commerce storefront / ecommerce | 0.6105 | Parcial — necesita catálogo, pero GraphQL + Elasticsearch + multidivisa es sobredimensionado. |
+| 2 | `CART-002` Cart and checkout service (140 h) | `BUD-2024-005` / ecommerce | 0.6159 | **Sí, parcial** — es el pago con tarjeta que pide, pero con motor de promociones e impuestos. |
+| 3 | `RECO-003` Personalized recommendations (110 h) | `BUD-2024-005` / ecommerce | 0.6396 | No — no ha pedido recomendaciones; entra por ser del mismo proyecto. |
+| 4 | `STORE-004` Storefront PWA (60 h) | `BUD-2024-005` / ecommerce | 0.6406 | Parcial — tienda web sí; PWA con SSR para SEO es más de lo que necesita. |
+| 5 | `RET-001` Returns portal (140 h) | `BUD-2024-008` Fashion returns and resale / ecommerce | 0.6433 | No — no ha mencionado devoluciones. |
 
 > **Comentario honesto.** El sector acierta, pero el resultado no sirve para estimar:
 > 1. **Un solo presupuesto acapara el top-5.** 4 de 5 chunks son de `BUD-2024-005`, una plataforma
