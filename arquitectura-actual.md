@@ -303,13 +303,15 @@ Todos anclados al trace de la sección 2.
 
 ### Fallo 5 — Sin umbral de relevancia
 - **Problema observado:** no hay presupuestos de fidelización, pero `/search` devuelve igualmente 5
-  resultados, y la estimación incluye un "loyalty program" de 7.500 € sin ningún dato histórico.
+  resultados, y la estimación incluye la fase "Implementation — user accounts & loyalty program"
+  (3 semanas / 7.500 €) sin ningún dato histórico detrás.
 - **Causa probable:** `k=5` fijo, sin distancia máxima: siempre se recupera algo.
 - **Propuesta de solución:** un umbral de distancia que marque las features "sin histórico" para que
   la generación lo tenga en cuenta.
 
 ### Otros (menor prioridad)
-- **`/api/v1/estimate` limita la entrada a 2.000 caracteres:** una transcripción real no cabe.
+- **`/api/v1/estimate` limita la entrada a 2.000 caracteres** (`EstimationRequest.description`,
+  `app/schemas/estimation.py:50`): `02_ambiguous.txt` (2.854) ya da 422, y una transcripción real no cabe.
 - **Sin filtro por metadata:** `ChunkStore.search` no admite `WHERE`; aquí no ha hecho falta (todo
   `ecommerce`), pero con otro cliente puede mezclar sectores.
 - **Sin índice vectorial (HNSW):** scan secuencial; es latencia a escala, no calidad, e irrelevante
