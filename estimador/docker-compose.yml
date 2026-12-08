@@ -12,23 +12,33 @@ services:
     env_file:
       - .env
 
-    # Override REDIS_URL for the in-network Redis service. The .env value
-    # (redis://localhost:6379) is meant for running uvicorn outside Docker.
+    # Override service URLs for the in-network services. The .env values are
+    # meant for running uvicorn outside Docker.
     environment:
       REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql+psycopg://estimator:estimator@estimator-postgres:5432/estimator
 
     depends_on:
       redis:
         condition: service_healthy
+      estimator-postgres:
+        condition: service_healthy
 
-    # Bind-mount the app/ directory so code changes are reflected immediately
-    # inside the container without rebuilding the image.
+    # Bind-mount code, tests, data and migrations so changes survive restarts
+    # without rebuilding the image.
     volumes:
       - ./app:/app/app
+      - ./tests:/app/tests
+      - ./data:/app/data
+      - ./scripts:/app/scripts
+      - ./alembic:/app/alembic
+      - ./alembic.ini:/app/alembic.ini
 
-    # Override the default CMD to enable auto-reload on file changes.
+    # Apply pending migrations on startup, then run uvicorn with auto-reload.
     # Remove --reload for production deployments.
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
 
     restart: unless-stopped
 
@@ -37,14 +47,18 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 5s
-      start_period: 10s
+      start_period: 30s
       retries: 3
 
   redis:
-    image: redis:7-alpine
+    # Redis Stack bundles the RediSearch + RedisJSON modules that redisvl uses
+    # to do vector similarity queries for the semantic cache. The vanilla
+    # ``redis:7-alpine`` image does NOT ship these modules.
+    image: redis/redis-stack:7.4.0-v0
     container_name: estimator-redis
     ports:
       - "6379:6379"
+      - "8001:8001"  # RedisInsight UI
     volumes:
       - redis_data:/data
     healthcheck:
@@ -54,5 +68,52 @@ services:
       retries: 3
     restart: unless-stopped
 
+  # Postgres 16 + pgvector (Session 6: pseudonym mappings + ingestion jobs;
+  # Session 8: RAG vector store). pgvector/pgvector:pg16 ships the extension
+  # precompiled — a single ``CREATE EXTENSION vector`` (migration) enables it.
+  #
+  # Service name is estimator-postgres (not plain "postgres") so it does not
+  # collide with estimator-web's own "postgres" service when a root compose
+  # pulls both subprojects in via `include:`. Host port 5433 avoids clashing
+  # with a local Postgres / estimator-web on 5432; inside the network it's 5432.
+  #
+  # DATABASE_URL stays on the sync psycopg driver (Alembic + Session 6 repos);
+  # the async asyncpg URL for the Session 8 store is derived from it in code
+  # (``+psycopg`` → ``+asyncpg``), as in estimator8.
+  estimator-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: estimator-postgres
+    environment:
+      POSTGRES_USER: estimator
+      POSTGRES_PASSWORD: estimator
+      POSTGRES_DB: estimator
+    # Session 8 live: tuning for HNSW index builds (as in estimator8). Parallel
+    # builds use shared memory, hence shm_size. Conservative values that work
+    # on any reasonable dev machine; in production they scale with the host's
+    # RAM (rule of thumb: shared_buffers ~25% of RAM, effective_cache_size
+    # ~75%, maintenance_work_mem as much as one index build needs without
+    # starving the rest). hnsw.ef_search is NOT set here: it is tuned per
+    # session with SET LOCAL (scripts/sweep_ef_search_s08.py).
+    shm_size: 1gb
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c effective_cache_size=1536MB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_maintenance_workers=2
+    ports:
+      # 5433 on the host to avoid clashing with a local Postgres on 5432.
+      - "5433:5432"
+    volumes:
+      - estimator_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "estimator", "-d", "estimator"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   redis_data:
+  estimator_postgres_data:

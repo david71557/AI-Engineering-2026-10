@@ -9,3 +9,12 @@
 # Archivos Python generados
 __pycache__/
 *.py[cod]
+.pytest_cache/
+
+# Historial local de estimaciones del cliente Streamlit
+.estimations_history.json
+
+# Adjuntos sintéticos del stress test (los regenera evals/stress/fixtures/build_pdfs.py)
+evals/stress/fixtures/*.pdf
+# Ejecuciones de prueba del runner (results.csv sí se versiona: es la evidencia del REPORT.md)
+evals/stress/smoke*.csv
