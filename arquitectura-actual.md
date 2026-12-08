@@ -321,54 +321,76 @@ Todos anclados al trace de la sección 2.
 
 ## 4. Propuesta de evolución arquitectónica
 
-Misma arquitectura de tres capas. Se añaden **cuatro cajas nuevas** (en rojo) que unen las dos
-islas. Lo verde se reutiliza.
+Mismas tres capas y mismas cajas que en la sección 1. Lo **verde** ya existe y se reutiliza tal
+cual. Lo **rojo con 🆕** es nuevo. Las **flechas gruesas** son las conexiones nuevas que unen las dos
+islas.
 
 ```mermaid
 flowchart TB
     subgraph FE["① Frontend"]
         UI["streamlit_app.py"]
     end
+
     subgraph BIZ["② Backend de negocio"]
-        NB["(sin cambios)"]
+        NB["No existe en este repo<br/>(sin cambios)"]
     end
 
     subgraph AI["③ Servicio IA — estimador (FastAPI)"]
         direction TB
 
-        Trans["POST /sessions/{id}/estimate<br/>transcripción cruda"]
+        EpSes["POST /sessions/{id}/estimate<br/>(transcripción cruda)"]
 
-        QU["🆕 Query Understanding<br/>transcripción → brief estructurado<br/>(features, escala, sector) + spec canónica EN"]
-        Retr2["🆕 Retriever filtrado<br/>(extiende SemanticRetriever:<br/>WHERE sector + k-NN + umbral)"]
-        Store[("store/ pgvector<br/>(reutilizado)")]
-        Embed["embedder.py<br/>(reutilizado)"]
-        Asm["🆕 Context Assembler<br/>agrupa por budget_id +<br/>totales de horas/coste"]
-        Gen["🆕 Generation<br/>EstimationService + reference_projects<br/>→ EstimationResult (reutiliza schema)"]
-        Est["Estimación fundamentada<br/>(cita los presupuestos usados)"]
+        subgraph NEW["🆕 Pipeline transcripción → estimación"]
+            QU["🆕 Query Understanding<br/>transcripción → brief estructurado<br/>(features, escala, sector)<br/>+ 1 query canónica EN por feature"]
+            Asm["🆕 Context Assembler<br/>agrupa por budget_id · totales h/€<br/>diversidad · marca 'sin histórico'"]
+        end
+
+        subgraph EST["Isla A · estimación"]
+            Svc["services/estimation.py<br/>EstimationService<br/>(ahora recibe reference_projects)"]
+            LLM["llm_wrapper.py<br/>Instructor → LLM"]
+        end
+
+        subgraph RAG["Isla B · RAG"]
+            OFF["ingestion/ (batch offline)"]
+            EpIngest["POST /embeddings/ingest"]
+            EpSearch["POST /search"]
+            Chunk["chunker.py"]
+            Embed["embedder.py"]
+            Store[("store/ — pgvector")]
+            Retr["retriever.py<br/>SemanticRetriever<br/>🆕 + filtro sector + umbral"]
+        end
     end
 
-    UI --> Trans --> QU
-    QU -->|"query normalizada"| Retr2
-    Retr2 --> Embed
-    Retr2 -->|"filtro + k-NN"| Store
-    Store -->|"top-k chunks"| Retr2
-    Retr2 -->|"chunks relevantes"| Asm
-    Asm -->|"presupuestos con totales"| Gen
-    Gen --> Est --> UI
+    UI --> EpSes
+    EpSes ==>|"transcripción"| QU
+    QU ==>|"queries por feature + sector"| Retr
+    Retr -->|"embed_one(query)"| Embed
+    Retr -->|"WHERE sector · k-NN cosine"| Store
+    Retr ==>|"chunks + distance (≤ umbral)"| Asm
+    Asm ==>|"reference_projects + features sin histórico"| Svc
+    QU ==>|"brief"| Svc
+    Svc --> LLM
+    LLM -->|"EstimationResult que cita budget_id"| EpSes --> UI
+
+    EpIngest --> Chunk --> Embed --> Store
+    EpSearch --> Retr
 
     classDef done fill:#e8f5e9,stroke:#2e7d32,stroke-width:1px;
     classDef new fill:#ffebee,stroke:#c62828,stroke-width:2px;
+    classDef none fill:#f5f5f5,stroke:#9e9e9e,stroke-dasharray:3 3;
 
-    class Store,Embed,Trans done;
-    class QU,Retr2,Asm,Gen new;
+    class UI,EpSes,Svc,LLM,OFF,EpIngest,EpSearch,Chunk,Embed,Store done;
+    class QU,Asm,Retr new;
+    class NB none;
 ```
 
-**Qué hace cada caja nueva y qué fluye entre ellas.** *Query Understanding* convierte la
-transcripción en un brief estructurado y en una query en el idioma y registro del corpus (Fallos 2
-y 3). El *Retriever filtrado* acota por sector, recupera y descarta lo que no supera el umbral
-(Fallo 5). El *Context Assembler* agrupa los chunks por presupuesto y adjunta sus totales (Fallo 4).
-*Generation* rellena el `<reference_projects>` que el prompt ya tiene y produce una estimación que
-cita sus referencias (Fallo 1). **La pieza más crítica es *Query Understanding*:** el trace muestra
-que, conectando hoy el retriever a la generación, la estimación se anclaría en una plataforma de
-460 h mientras el MVP de 140 h que encaja queda fuera del top-5. Sin una buena query, generar mejor
-solo hace más convincente una referencia equivocada.
+**Responsabilidades y flujo.** *Query Understanding* convierte la transcripción en un **brief**
+(features, escala, sector) y en una query canónica en inglés técnico por feature (Fallos 2 y 3). El
+*SemanticRetriever* ampliado recibe esas queries, filtra por sector y devuelve solo los **chunks con
+distancia** bajo el umbral (Fallo 5). El *Context Assembler* agrupa esos chunks por `budget_id`,
+añade los totales de horas y coste, y entrega `reference_projects` más la lista de features **sin
+histórico** (Fallo 4). `EstimationService` ya existe: solo pasa a recibir el brief y ese contexto, y
+devuelve un `EstimationResult` que cita sus presupuestos (Fallo 1). **La pieza más crítica es *Query
+Understanding*:** si hoy se conectara el retriever con la estimación, el trace la anclaría en la
+plataforma de 460 h, y el MVP de 140 h que encaja quedaría fuera del top-5. Sin una buena query,
+mejorar la generación solo hace más convincente una referencia equivocada.
