@@ -55,7 +55,24 @@ dependencies = [
     # SQLAlchemy and exposes l2_distance / cosine_distance / max_inner_product.
     "asyncpg>=0.29",
     "pgvector>=0.3",
+    # SQLAlchemy's async engine needs greenlet; explicit so host runs
+    # (scripts/eval_retrieval_s10.py via `uv run`) work, not only the image.
+    "greenlet>=3.0",
+    # Session 9 — RAG API hardening (per-API-key rate limiting).
+    "slowapi>=0.1.9",
+    # Session 10 — cross-encoder reranking (recall-then-rerank). Pulls torch,
+    # pinned below to the CPU-only wheels (no multi-GB CUDA download).
+    "sentence-transformers>=3.0",
+    "torch>=2.2",
 ]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [

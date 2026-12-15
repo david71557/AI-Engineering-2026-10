@@ -45,6 +45,14 @@ COPY alembic/ /app/alembic/
 COPY alembic.ini /app/alembic.ini
 COPY scripts/ /app/scripts/
 COPY data/ /app/data/
+# Session 10 — golden set for scripts/eval_retrieval_s10.py.
+COPY evals/ /app/evals/
+
+# Session 10 — Hugging Face cache for the cross-encoder weights (downloaded on
+# the first rerank). Created here so the non-root user owns it and the compose
+# named volume mounted on it inherits that ownership.
+ENV HF_HOME=/app/.cache/huggingface
+RUN mkdir -p /app/.cache/huggingface
 
 # Ensure the non-root user owns everything it needs to run.
 RUN chown -R appuser:appgroup /app

@@ -725,3 +725,88 @@ Cómo funciona (`app/services/runtime_config.py`):
 http PUT :8000/api/v1/config/models models:='{"PRIMARY_MODEL": "gpt-4o"}'
 http PUT :8000/api/v1/config/models models:='{"PRIMARY_MODEL": null}'
 ```
+
+## Sesión 9 — Pipeline RAG de extremo a extremo
+
+Cierra el bucle *transcripción → estimación* sobre el almacén vectorial de la sesión 8. Todo vive en `app/generation/rag/` (el paquete `app/embedding_pipeline/` se reutiliza tal cual).
+
+```
+POST /v1/estimate/from-transcript   (X-API-Key = ESTIMATE_API_KEY, 10/min, idempotente)
+  └→ app/generation/rag/estimator.py::estimate_from_transcript
+       1. query_reformulator.reformulate_query    transcripción → EstimationQuery (REFORMULATION_MODEL)
+       2. compose_search_text + embed              texto técnico corto en inglés, alineado con el corpus
+       3. retrieval.pipeline.retrieve              k-NN filtrado (sector) + umbral; soft-fail → "insufficient"
+       4. truncate_to_token_budget + build_context_block   chunks enteros dentro de <source id=…>
+       5. generate_estimate                        Estimate con módulos → tareas en engineer-days (GENERATION_MODEL)
+       6. validate_citations                       ids inventados → 1 reintento correctivo; si persiste, confidence="low"
+       7. check_coherence                          "insufficient" sin números; 1 reparación, si no 502
+```
+
+- `POST /v1/retrieval/search` (X-API-Key = `RETRIEVAL_API_KEY`, 120/min): recuperación filtrada (`sectors`, `project_year_min/max`, `chunk_types`, `distance_threshold`). Sustituye al `POST /search` de la sesión 8, que se mantiene por compatibilidad.
+- Las dos claves son independientes y se comparan en tiempo constante (`app/routers/security.py`). Sin clave en `.env`, el router responde 401.
+- Rate limiting por API key con slowapi (`app/routers/rate_limiting.py`) y cabecera `X-Request-ID` de correlación en todas las respuestas (middleware en `app/main.py`).
+- Idempotencia (`app/generation/rag/idempotency.py`): misma `idempotency_key` → misma estimación sin volver a pagar el LLM. Redis si está disponible, dict en memoria si no.
+- `LLMWrapper.complete_structured` acepta ahora `model_override` y `reasoning_effort` (este último solo se envía a modelos de razonamiento: gpt-5, o1, o3, o4).
+
+```bash
+http POST :8000/v1/estimate/from-transcript X-API-Key:$ESTIMATE_API_KEY \
+  transcript=@data/seed/transcripts/transcripcion_2025-01-15_acme.txt idempotency_key=acme-1
+```
+
+## Sesión 10 — Búsqueda híbrida y reranking (y cuánto compensan)
+
+El problema: "similar" no es "relevante". El embedding acerca el *payout* de un marketplace de e-commerce a una pasarela de pagos fintech porque los dos hablan de pagos. Hay dos técnicas, cada una con su propio interruptor:
+
+| Técnica | Qué hace | Dónde |
+|---|---|---|
+| **Búsqueda híbrida** | Añade una rama léxica (full-text de Postgres: `plainto_tsquery` + `ts_rank_cd` sobre la columna generada `content_tsv` con índice GIN) y la fusiona con la vectorial mediante **Reciprocal Rank Fusion**: `score = Σ 1/(k + rank)`, `k = RRF_K = 60`. RRF fusiona por posición, no por puntuación, porque distancia coseno y `ts_rank_cd` no son comparables. | migración `0003_session10_fts`, `ChunkStore.search_lexical`, `app/generation/rag/retrieval/fusion.py` |
+| **Reranking** | *Recall-then-rerank*: recupera muchos candidatos (`RETRIEVAL_RECALL_TOP_K = 50`) y un **cross-encoder** (`cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, multilingüe y apto para CPU) puntúa cada par (consulta, chunk) y se queda con los `RERANK_TOP_N = 5` mejores. | `app/generation/rag/retrieval/reranker.py`, `pipeline.py` |
+
+`app/generation/rag/retrieval/pipeline.py::retrieve()` compone las cuatro configuraciones con el mismo contrato de salida (`RetrievalResult`). El modo se resuelve por precedencia: **campo de la petición → override en runtime → `.env`**.
+
+```bash
+# Por petición
+http POST :8000/v1/retrieval/search X-API-Key:$RETRIEVAL_API_KEY \
+  query_text="Real-time payments gateway with fraud detection" search_mode=hybrid rerank:=true
+
+# En caliente para todo el servicio (también lo usa /v1/estimate/from-transcript)
+http PUT :8000/api/v1/config/retrieval search_mode=hybrid rerank:=true
+http PUT :8000/api/v1/config/retrieval search_mode:=null rerank:=null   # volver al .env
+```
+
+Los defaults (`RETRIEVAL_SEARCH_MODE=vector`, `RERANKER_ENABLED=false`) reproducen la línea base de la sesión 9. El modelo del cross-encoder se carga la primera vez que se reordena: el arranque y los tests no necesitan torch. Los pesos se guardan en el volumen `hf_cache`.
+
+### Medir: ¿compensa?
+
+```bash
+uv run alembic upgrade head                        # 0003: columna content_tsv + índice GIN
+uv run python scripts/query_examples.py            # ingesta el corpus (idempotente)
+uv run python -m app.generation.rag.retrieval.verify_reranker # el modelo carga y ordena bien un par trivial
+uv run python scripts/eval_retrieval_s10.py --output evals/retrieval_s10_report.md
+```
+
+`scripts/eval_retrieval_s10.py` pasa el golden set `evals/golden_retrieval.json` por las cuatro configuraciones. Son 5 consultas, cada una anotada a mano con sus presupuestos relevantes y con trampas "similares pero irrelevantes". El script informa de:
+
+- **Calidad**: precision@5 (fracción del top-5 cuyo `budget_id` es relevante) y MRR (posición del primer relevante), con su diferencia respecto a la línea base A.
+- **Coste**: latencia media y p95 de la recuperación, y el factor frente a A. El embedding de la consulta se calcula una sola vez y no entra en el tiempo, porque es igual en las cuatro configuraciones; se mide solo lo que añade cada técnica.
+- Desglose por consulta y top-5 de presupuestos recuperados en cada configuración, con los relevantes marcados.
+
+El informe generado se guarda en `evals/retrieval_s10_report.md`.
+
+### Resultados observados en este repo
+
+Corpus base (17 presupuestos, 60 chunks), 5 consultas y 5 ejecuciones cronometradas por consulta y configuración. El reranker corre en CPU en el host.
+
+| Config | Búsqueda | Rerank | Precision@5 | MRR | Latencia media | × A |
+|---|---|---|---|---|---|---|
+| A | Vector | No | 0,92 | 1,00 | 53 ms | 1,0× |
+| B | Híbrida | No | 0,92 | 1,00 | 58 ms | 1,1× |
+| C | Vector | Sí | 0,92 | 1,00 | 5.254 ms | 99× |
+| D | Híbrida | Sí | 0,92 | 1,00 | 6.209 ms | 117× |
+
+Lectura:
+
+- **Con este corpus, ninguna de las dos técnicas mejora la precisión media.** La línea base ya está cerca del techo: el primer resultado siempre es relevante (MRR 1,0) y solo falla el quinto puesto en Q3 y Q4.
+- **La híbrida casi no cuesta (+5 ms) y tampoco aporta**: con consultas ya limpias y en inglés, la rama léxica devuelve lo mismo que la vectorial y RRF no cambia el top-5.
+- **El reranking cambia resultados, pero en conjunto no gana nada.** En Q4 sustituye la trampa logística (BUD-2024-014) por un relevante (0,80 → 1,00). En Q1 cambia un relevante (BUD-2024-003) por la migración de core bancario (BUD-2024-016), que es del mismo sector pero no está anotada (1,00 → 0,80). Cuesta unas 100 veces más de latencia: ~5 s por consulta para reordenar 50 candidatos en CPU.
+- Conclusión: con este volumen, **la línea base A es la configuración razonable**. Los interruptores quedan apagados por defecto y se pueden activar por petición o en caliente cuando el corpus crezca, que es cuando la recuperación vectorial empieza a mezclar dominios cercanos. Reducir `RETRIEVAL_RECALL_TOP_K` (por ejemplo a 20) bajaría el coste del reranking de forma más o menos proporcional.

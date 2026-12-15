@@ -61,6 +61,9 @@ MODEL_COSTS: dict[str, dict[str, float]] = {
     "claude-haiku-4-5": {"input": 1.00, "output": 5.00},
     "claude-haiku-4-5-20251001": {"input": 1.00, "output": 5.00},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00},
+    # Session 9 — RAG reformulation / generation.
+    "gpt-5-mini": {"input": 0.25, "output": 2.00},
+    "gpt-5": {"input": 1.25, "output": 10.00},
 }
 
 
@@ -107,6 +110,12 @@ def _provider_from_model(model: str) -> str:
     if name.startswith("gpt") or name.startswith("o1") or name.startswith("o3"):
         return "openai"
     return "unknown"
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """OpenAI reasoning models accept ``reasoning_effort``; others reject it."""
+    name = _normalise_model_name(model).lower()
+    return name.startswith(("gpt-5", "o1", "o3", "o4"))
 
 
 class LLMWrapper:
@@ -259,15 +268,19 @@ class LLMWrapper:
         system_prompt: str,
         user_message: str,
         response_model: type[T],
+        model_override: str | None = None,
         max_tokens: int = 4000,
         max_retries: int = 3,
+        reasoning_effort: str | None = None,
     ) -> tuple[T, dict[str, Any]]:
         """Ask for JSON matching ``response_model`` and validate it with Pydantic.
 
         Same contract as Instructor (which can't be installed next to openai>=3):
         when validation fails, the error is fed back to the model as a new user
-        turn and it gets another try, up to ``max_retries`` extra attempts. Goes
-        through the Router, so the fallback model still applies.
+        turn and it gets another try, up to ``max_retries`` extra attempts.
+        Without ``model_override`` it goes through the Router (fallback applies);
+        with it, straight to that model (Session 9 RAG reformulation/generation).
+        ``reasoning_effort`` is forwarded only to reasoning models (gpt-5 family).
 
         Returns ``(instance, meta)``; ``meta`` holds model, provider, latency_ms,
         cost_usd, token usage and attempts. No caching here: as in estimator, the
@@ -279,8 +292,10 @@ class LLMWrapper:
                 {"role": "user", "content": user_message},
             ],
             response_model=response_model,
+            model_override=model_override,
             max_tokens=max_tokens,
             max_retries=max_retries,
+            reasoning_effort=reasoning_effort,
         )
 
     def complete_structured_chat(
@@ -291,6 +306,7 @@ class LLMWrapper:
         model_override: str | None = None,
         max_tokens: int = 4000,
         max_retries: int = 3,
+        reasoning_effort: str | None = None,
     ) -> tuple[T, dict[str, Any]]:
         """Conversational variant of :meth:`complete_structured` (Session 5).
 
@@ -315,6 +331,9 @@ class LLMWrapper:
         tokens_in = tokens_out = 0
         cost_usd = 0.0
         served_model = model_override or self.primary_model
+        extra_kwargs: dict[str, Any] = {}
+        if reasoning_effort and _is_reasoning_model(served_model):
+            extra_kwargs["reasoning_effort"] = reasoning_effort
 
         log.info(
             "llm_structured_call_started",
@@ -330,6 +349,7 @@ class LLMWrapper:
                     messages=messages,
                     max_tokens=max_tokens,
                     response_format=response_format,
+                    **extra_kwargs,
                 )
             except Exception as exc:
                 log.error(

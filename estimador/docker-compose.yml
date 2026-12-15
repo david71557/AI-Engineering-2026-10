@@ -31,8 +31,11 @@ services:
       - ./tests:/app/tests
       - ./data:/app/data
       - ./scripts:/app/scripts
+      - ./evals:/app/evals
       - ./alembic:/app/alembic
       - ./alembic.ini:/app/alembic.ini
+      # Session 10: persist the cross-encoder weights across container recreates.
+      - hf_cache:/app/.cache/huggingface
 
     # Apply pending migrations on startup, then run uvicorn with auto-reload.
     # Remove --reload for production deployments.
@@ -117,3 +120,4 @@ services:
 volumes:
   redis_data:
   estimator_postgres_data:
+  hf_cache:

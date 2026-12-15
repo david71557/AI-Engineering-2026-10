@@ -32,7 +32,7 @@ from app.ingestion.parsers.registry import ParserRegistry, default_registry
 from app.services.cache import EstimationCache
 from app.services.estimation import EstimationService
 from app.services.llm_wrapper import LLMWrapper
-from app.services.runtime_config import RuntimeModelConfig
+from app.services.runtime_config import RuntimeModelConfig, RuntimeRetrievalConfig
 from app.sessions.store import SessionStore
 
 log = structlog.get_logger()
@@ -174,6 +174,52 @@ def get_semantic_retriever() -> SemanticRetriever | None:
         session_factory=get_async_session_factory(),
         store=get_chunk_store(),
     )
+
+
+# --- Sessions 9-10: RAG estimation pipeline ----------------------------------
+
+
+def get_async_session_factory():
+    """Async session factory for the vector store. Imported lazily (asyncpg is
+    only loaded when something actually queries); patchable in tests."""
+    from app.persistence.database import get_async_session_factory as _factory
+
+    return _factory()
+
+
+@lru_cache
+def get_runtime_retrieval_config() -> RuntimeRetrievalConfig:
+    """Redis-backed override store for the Session 10 retrieval toggles (search
+    mode + reranking), read per call so a flip takes effect on the next
+    retrieval without a restart."""
+    settings = get_settings()
+    return RuntimeRetrievalConfig.from_url(settings.REDIS_URL, settings)
+
+
+@lru_cache
+def get_reranker():
+    """Cross-encoder reranker singleton (Session 10). The model loads lazily on
+    the first rerank, so building this is cheap and needs no torch at import."""
+    from app.generation.rag.retrieval.reranker import CrossEncoderReranker
+
+    return CrossEncoderReranker.from_settings()
+
+
+@lru_cache
+def get_idempotency_store():
+    """Idempotency cache for ``POST /v1/estimate/from-transcript`` (singleton):
+    Redis when reachable, in-process dict otherwise."""
+    from app.generation.rag.idempotency import IdempotencyStore
+
+    return IdempotencyStore.from_settings(get_settings())
+
+
+@lru_cache
+def get_token_encoder():
+    """tiktoken ``cl100k_base`` encoder used for the context token budget."""
+    import tiktoken
+
+    return tiktoken.get_encoding("cl100k_base")
 
 
 @lru_cache
