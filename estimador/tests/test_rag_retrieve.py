@@ -227,7 +227,10 @@ def test_search_lexical_uses_full_text_english_config():
         ChunkStore().search_lexical(session, query_text="payments gateway", top_k=50)
     )
     sql = _sql(session.statements[0])
-    assert "plainto_tsquery" in sql
+    # OR semantics: the AND tsquery from plainto_tsquery is rewritten '&' → '|'.
+    assert "replace(CAST(plainto_tsquery(" in sql and "AS TEXT)" in sql
+    params = session.statements[0].compile(dialect=postgresql.dialect()).params
+    assert "&" in params.values() and "|" in params.values()
     assert "chunks.content_tsv @@" in sql
     assert "ts_rank_cd(chunks.content_tsv" in sql
     assert "DESC" in sql

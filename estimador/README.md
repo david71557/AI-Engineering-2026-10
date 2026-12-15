@@ -795,18 +795,24 @@ El informe generado se guarda en `evals/retrieval_s10_report.md`.
 
 ### Resultados observados en este repo
 
-Corpus base (17 presupuestos, 60 chunks), 5 consultas y 5 ejecuciones cronometradas por consulta y configuración. El reranker corre en CPU en el host.
+Corpus base (17 presupuestos, 60 chunks), 5 consultas y 3 ejecuciones cronometradas por consulta y configuración. El reranker corre en CPU en el host.
+
+**Diferencia con la referencia `ai-engineering-session_10`: la rama léxica usa OR.** La referencia usa `plainto_tsquery`, que une todos los términos con AND. Con descripciones de proyecto (más de 10 términos), ningún chunk los contiene todos, así que la rama léxica devolvía **0 resultados en las 5 consultas** y B y D salían idénticas a A y C. `search_lexical` reescribe `&` como `|`: un chunk coincide si comparte cualquier término, y `ts_rank_cd` ordena primero los que coinciden en más. Ahora la rama léxica devuelve entre 11 y 35 candidatos por consulta.
 
 | Config | Búsqueda | Rerank | Precision@5 | MRR | Latencia media | × A |
 |---|---|---|---|---|---|---|
-| A | Vector | No | 0,92 | 1,00 | 53 ms | 1,0× |
-| B | Híbrida | No | 0,92 | 1,00 | 58 ms | 1,1× |
-| C | Vector | Sí | 0,92 | 1,00 | 5.254 ms | 99× |
-| D | Híbrida | Sí | 0,92 | 1,00 | 6.209 ms | 117× |
+| A | Vector | No | 0,92 | 1,00 | 51 ms | 1,0× |
+| B | Híbrida | No | 0,88 | 1,00 | 56 ms | 1,1× |
+| C | Vector | Sí | 0,92 | 1,00 | 4.644 ms | 90× |
+| D | Híbrida | Sí | 0,92 | 1,00 | 5.650 ms | 110× |
 
 Lectura:
 
 - **Con este corpus, ninguna de las dos técnicas mejora la precisión media.** La línea base ya está cerca del techo: el primer resultado siempre es relevante (MRR 1,0) y solo falla el quinto puesto en Q3 y Q4.
-- **La híbrida casi no cuesta (+5 ms) y tampoco aporta**: con consultas ya limpias y en inglés, la rama léxica devuelve lo mismo que la vectorial y RRF no cambia el top-5.
-- **El reranking cambia resultados, pero en conjunto no gana nada.** En Q4 sustituye la trampa logística (BUD-2024-014) por un relevante (0,80 → 1,00). En Q1 cambia un relevante (BUD-2024-003) por la migración de core bancario (BUD-2024-016), que es del mismo sector pero no está anotada (1,00 → 0,80). Cuesta unas 100 veces más de latencia: ~5 s por consulta para reordenar 50 candidatos en CPU.
-- Conclusión: con este volumen, **la línea base A es la configuración razonable**. Los interruptores quedan apagados por defecto y se pueden activar por petición o en caliente cuando el corpus crezca, que es cuando la recuperación vectorial empieza a mezclar dominios cercanos. Reducir `RETRIEVAL_RECALL_TOP_K` (por ejemplo a 20) bajaría el coste del reranking de forma más o menos proporcional.
+- **La híbrida empeora un poco (−0,04) y cuesta +5 ms.** En Q1 la rama léxica sube la migración de core bancario (BUD-2024-016, del mismo sector pero no anotada) por encima de BUD-2024-003 (1,00 → 0,80). En Q4 cambia una trampa por otra: la logística de almacén (BUD-2024-014) por la monitorización remota de pacientes (BUD-2024-010), que comparte palabras como *monitoring* e *ingestion*.
+- **El reranking compensa ese error, pero no mejora la base.** C y D dan exactamente el mismo top-5. En Q4 sube un relevante en lugar de la trampa (0,80 → 1,00) y en Q1 hace el mismo cambio a BUD-2024-016 (1,00 → 0,80). Cuesta unas 100 veces más de latencia: ~5 s por consulta para reordenar 50 candidatos en CPU.
+- **Contraste con la referencia.** `ai-engineering-session_10`, ejecutada con su propio código y su corpus, da 0,92 en las cuatro configuraciones. A y C coinciden consulta por consulta con estimador. B sale idéntica a A porque su rama léxica con AND devuelve 0 chunks, así que en la referencia la búsqueda híbrida nunca llega a participar.
+
+### Conclusiones
+
+Usaríamos la **configuración A (búsqueda vectorial, sin reranking)**, con las otras tres disponibles por petición o en caliente. Es la que tiene la mejor precisión (0,92, MRR 1,0: el primer resultado siempre es relevante) y la menor latencia (~50 ms). La búsqueda híbrida no compensa aquí: los presupuestos son textos cortos en inglés y muy distintos entre sí, y lo que añade la rama léxica son coincidencias de palabras sueltas (*monitoring*, *integration*) que meten presupuestos de otra funcionalidad y bajan la precisión a 0,88. **El reranking no justifica su latencia en este caso.** Su ganancia neta es cero (acierta en Q4 y falla en Q1) y cuesta ~90 veces más, unos 5 s por consulta en CPU. Ese coste parece asumible en `/v1/estimate/from-transcript`, donde la generación con gpt-5 ya tarda decenas de segundos, pero pagar 5 s por nada sigue sin tener sentido. En `/v1/retrieval/search`, que es interactivo, sería inaceptable. Además, en el flujo de estimación el filtro por sector que saca la reformulación ya bloquea el error típico que el enunciado quiere evitar: que se cuele un presupuesto de pagos fintech en una consulta de e-commerce. Esta decisión tiene dos límites que conviene dejar escritos. Con 5 consultas, cada cambio en el 5.º puesto mueve la media ±0,04, así que las diferencias medidas son pequeñas. Y fuera del golden set sí vimos esa confusión cuando la consulta no menciona el sector: para "Online store where customers pay by card…", la pasarela fintech BUD-2024-003 sale 2.ª y 3.ª. Por eso revisaríamos la decisión si el corpus crece o si aparecen transcripciones ambiguas sin sector claro, ampliando antes el golden set con esos casos. Si el reranking llegara a ganar, empezaríamos bajando `RETRIEVAL_RECALL_TOP_K` (por ejemplo a 20) para reducir su coste más o menos en proporción.

@@ -8,12 +8,16 @@ Adds a STORED generated ``content_tsv`` column derived from ``content`` plus a
 GIN index, so the hybrid retriever can run a keyword (``ts_rank_cd``) branch
 alongside the existing vector branch and fuse both with RRF.
 
-Text-search configuration: the corpus (``data/budgets_sample.json``) is written
-in ENGLISH ("Faceted search", "Order lifecycle", …), so we use the ``english``
-configuration — its stemming and stop-word list are what lift lexical recall on
-this corpus. Switching to ``spanish`` only changes the regconfig string in two
-places (here and the ``plainto_tsquery`` call in the repository), both kept
-consistent on purpose.
+Text-search configuration note: the exercise statement says the budgets are in
+Spanish, but the corpus actually ingested into the vector store
+(``data/budgets_sample.json``) is written in ENGLISH ("Faceted search", "Order
+lifecycle", …); the Spanish JSON files under ``data/seed/budgets`` are Session 6
+raw data and are never chunked or embedded. We therefore use the ``english``
+configuration: its stemming and stop-word list are what actually lift lexical
+recall on this corpus (``spanish`` would keep "payments" and "payment" as
+different lexemes). Switching only changes the regconfig string in two places
+(here and the ``plainto_tsquery`` call in the repository), both kept consistent
+on purpose.
 
 GENERATED ALWAYS … STORED: Postgres recomputes the tsvector on every
 insert/update of ``content``, so there is no trigger to maintain and the lexical

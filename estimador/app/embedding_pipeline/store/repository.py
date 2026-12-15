@@ -8,7 +8,7 @@ and leaves no orphan ``documents`` row.
 
 from __future__ import annotations
 
-from sqlalchemy import Integer, Row, cast, func, select
+from sqlalchemy import Integer, Row, Text, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.embedding_pipeline.schemas import EmbeddedChunk
@@ -162,15 +162,24 @@ class ChunkStore:
     ) -> list[Row]:
         """Keyword ranking over the generated ``content_tsv`` column.
 
-        ``plainto_tsquery`` turns the query into a tsquery (AND of its lexemes,
-        stop-words dropped), ``@@`` keeps only matching chunks and ``ts_rank_cd``
-        (cover density) ranks them — higher is better, the opposite of vector
-        distance. The ``english`` config MUST match the generated column's config
+        ``plainto_tsquery`` normalises the query (stemming, stop-words dropped)
+        but joins its lexemes with AND (``&``). A project description has 10+
+        lexemes and no single budget component contains all of them, so the AND
+        query matched ZERO chunks on every golden query and hybrid search
+        silently degraded to pure vector search. We therefore rewrite the ``&``
+        into ``|`` (OR): a chunk matches if it shares ANY lexeme with the query,
+        and ``ts_rank_cd`` (cover density) ranks chunks with more, closer
+        matches higher — higher is better, the opposite of vector distance.
+        (Deliberate deviation from the ai-engineering-session_10 reference,
+        which keeps the AND query and has the same zero-hit behaviour.)
+
+        The ``english`` config MUST match the generated column's config
         (migration 0003) or matching silently changes and the GIN index is
         bypassed. Structural filters mirror ``search_filtered`` so both branches
         see the same candidate space. Ordered by rank DESC, capped at ``top_k``.
         """
-        tsquery = func.plainto_tsquery("english", query_text)
+        and_query = cast(func.plainto_tsquery("english", query_text), Text)
+        tsquery = func.to_tsquery("english", func.replace(and_query, "&", "|"))
         rank = func.ts_rank_cd(ChunkRow.content_tsv, tsquery)
         structural_filters = self._structural_filters(
             sectors=sectors,
